@@ -125,19 +125,21 @@ pub fn implied_volatility(side: Side, p: European, target: f64,
     let upper = match side { .Call => a, .Put => b }
     if target < lower || target >= upper { return .None }
     if target == lower { return .Some(0.0) }
-    let high_input = European { volatility: max_vol, ..base }
-    let .Some(high_price) = price(side, high_input) else { return .None }
+    let .Some(high_price) = price(side, European { volatility: max_vol, ..base }) else { return .None }
     if target > high_price { return .None }
     if target == high_price { return .Some(max_vol) }
-    let lo: f64 = 0.0
-    let hi = max_vol
-    for _ in 0..100 {
-        let mid = lo + 0.5 * (hi - lo)
-        let .Some(value) = price(side, European { volatility: mid, ..base }) else { return .None }
-        if (value - target).abs() <= price_tol { return .Some(mid) }
-        if mid == lo || mid == hi { return .None }
-        if value < target { lo = mid } else { hi = mid }
+    let cfg = bloodfin.numerics.RootConfig {
+        x_tol: 0.0, f_tol: price_tol, max_iter: 100, method: .Bisection
     }
-    .None
+    let solved = bloodfin.numerics.bracketed(0.0, max_vol, cfg) { sigma =>
+        match price(side, European { volatility: sigma, ..base }) {
+            .Some(value) => .Some(value - target),
+            .None => .None,
+        }
+    }
+    match solved {
+        .Ok(r) if r.residual_met() => .Some(r.root),
+        _ => .None,
+    }
 }
 

@@ -14,9 +14,9 @@ No external runtime dependencies, networking or trading execution.
 - Bounded implied volatility solver.
 - Streaming Welford moments, log returns and annualised volatility.
 - Normal PDF/CDF using Blood standard-library math.
-- Native Blood test suites and independently computed Python reference checks.
+- Native Blood test suites, including independently calculated numerical reference values.
 
-**Status: development snapshot, not a production release.** GitHub CI verified Blood 0.0.28 on Ubuntu 24.04: package check passed, 11/11 VM tests passed, 11/11 native tests passed, and 6/6 Python reference tests passed. The Python checks validate reference mathematics independently; they do not execute Blood. See [CI run #2](https://github.com/hass-nation/BloodFin/actions/runs/53095841927). Blood itself is pre-alpha; do not use this with real money.
+**Status: development snapshot, not a production release.** GitHub CI verified Blood 0.0.28 on Ubuntu 24.04: package check passed, 11/11 VM tests passed, 11/11 native tests passed, and 6/6 historical Python reference tests passed. The reference scenarios are being migrated to native Blood tests for v0.2. See [CI run #2](https://github.com/hass-nation/BloodFin/actions/runs/53095841927). Blood itself is pre-alpha; do not use this with real money.
 
 ## Build and test
 
@@ -27,7 +27,7 @@ blood --version
 blood check
 blood test
 blood test --engine native
-python tools/reference_checks.py
+blood bench --samples 3
 ```
 
 Before extending the code, consult the installed Blood skill and run the upstream package discovery commands. The manifest pins the compiler; upgrade intentionally.

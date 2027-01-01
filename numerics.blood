@@ -1,0 +1,273 @@
+namespace bloodfin.numerics
+
+/// Every error denotes an invalid input or an unrepresentable calculation.
+/// Finite but unconverged roots return a report with an explicit status.
+@derive(Copy)
+pub enum NumericError {
+    InvalidInterval, InvalidTolerance, InvalidLimit, Unbracketed,
+    UndefinedValue, NonFinite, InvalidPanels, InvalidGrid, OutOfDomain
+}
+
+@derive(Copy)
+pub enum RootMethod { Bisection, Secant, Newton }
+
+@derive(Copy)
+pub enum RootStatus { Residual, Bracket, IterationLimit, Stalled }
+
+@derive(Copy)
+pub struct RootConfig {
+    pub x_tol: f64,
+    pub f_tol: f64,
+    pub max_iter: u64,
+    pub method: RootMethod,
+}
+
+@derive(Copy)
+pub struct RootReport {
+    pub root: f64,
+    pub residual: f64,
+    pub lo: f64,
+    pub hi: f64,
+    pub iterations: u64,
+    pub evaluations: u64,
+    pub derivative_evaluations: u64,
+    pub status: RootStatus,
+}
+
+/// Residual success is stronger than merely localising a sign change.
+pub fn RootReport.residual_met(r: RootReport) -> bool { r.status is .Residual }
+
+priv fn same_sign(a: f64, b: f64) -> bool {
+    (a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0)
+}
+
+/// Midpoint avoids overflow even on a bracket spanning opposite extremes.
+priv fn midpoint(a: f64, b: f64) -> f64 {
+    if a < 0.0 && b > 0.0 { a * 0.5 + b * 0.5 } else { a + (b - a) * 0.5 }
+}
+
+priv fn report(lo: f64, hi: f64, flo: f64, fhi: f64, n: u64,
+               evals: u64, devals: u64, status: RootStatus) -> RootReport {
+    let (x, fx) = if flo.abs() <= fhi.abs() { (lo, flo) } else { (hi, fhi) }
+    RootReport { root: x, residual: fx, lo, hi, iterations: n,
+                 evaluations: evals, derivative_evaluations: devals, status }
+}
+
+/// A safeguarded bracketed scalar solver. Function and derivative return
+/// None for undefined evaluations. An undefined derivative falls back to
+/// bisection. Opposite signs (or endpoint zero) are required; a sign change
+/// only implies a root under continuity. A bracket termination is not a
+/// residual certificate. Newton and secant proposals must be interior to
+/// the central half of the old interval; otherwise use the midpoint.
+pub fn solve(lo0: f64, hi0: f64, cfg: RootConfig,
+             f: f64 -> Option<f64>, derivative: f64 -> Option<f64>) -> Result<RootReport, NumericError> {
+    if !lo0.is_finite() || !hi0.is_finite() || lo0 >= hi0 { return .Err(.InvalidInterval) }
+    if !cfg.x_tol.is_finite() || cfg.x_tol < 0.0 ||
+       !cfg.f_tol.is_finite() || cfg.f_tol < 0.0 { return .Err(.InvalidTolerance) }
+    if cfg.max_iter == 0 || cfg.max_iter > 1000000 { return .Err(.InvalidLimit) }
+    let lo = lo0
+    let hi = hi0
+    let .Some(flo0) = f(lo) else { return .Err(.UndefinedValue) }
+    if !flo0.is_finite() { return .Err(.NonFinite) }
+    let .Some(fhi0) = f(hi) else { return .Err(.UndefinedValue) }
+    if !fhi0.is_finite() { return .Err(.NonFinite) }
+    let flo = flo0
+    let fhi = fhi0
+    let evals: u64 = 2
+    let devals: u64 = 0
+    if flo == 0.0 || fhi == 0.0 {
+        return .Ok(report(lo, hi, flo, fhi, 0, evals, devals, .Residual))
+    }
+    if same_sign(flo, fhi) { return .Err(.Unbracketed) }
+    for i in 0..cfg.max_iter {
+        if flo.abs().min(fhi.abs()) <= cfg.f_tol {
+            return .Ok(report(lo, hi, flo, fhi, i, evals, devals, .Residual))
+        }
+        // Use half the width to avoid overflow in very wide brackets.
+        if hi * 0.5 - lo * 0.5 <= cfg.x_tol * 0.5 && cfg.x_tol > 0.0 {
+            return .Ok(report(lo, hi, flo, fhi, i, evals, devals, .Bracket))
+        }
+        let mid = midpoint(lo, hi)
+        if mid == lo || mid == hi {
+            return .Ok(report(lo, hi, flo, fhi, i, evals, devals, .Stalled))
+        }
+        let candidate = mid
+        let q1 = midpoint(lo, mid)
+        let q3 = midpoint(mid, hi)
+        if cfg.method is .Secant {
+            // Normalise endpoint magnitudes before forming their ratio.
+            let scale = flo.abs().max(fhi.abs())
+            let left = flo.abs() / scale
+            let right = fhi.abs() / scale
+            let w = left / (left + right)
+            let proposed = lo * (1.0 - w) + hi * w
+            if proposed.is_finite() && proposed > q1 && proposed < q3 { candidate = proposed }
+        }
+        if cfg.method is .Newton {
+            let (x, fx) = if flo.abs() <= fhi.abs() { (lo, flo) } else { (hi, fhi) }
+            devals += 1
+            if derivative(x) is .Some(d) {
+                if d.is_finite() && d != 0.0 {
+                    let proposed = x - fx / d
+                    if proposed.is_finite() && proposed > q1 && proposed < q3 { candidate = proposed }
+                }
+            }
+        }
+        let .Some(fc) = f(candidate) else { return .Err(.UndefinedValue) }
+        evals += 1
+        if !fc.is_finite() { return .Err(.NonFinite) }
+        if fc.abs() <= cfg.f_tol {
+            // Preserve the sign-changing bracket around the successful sample.
+            if same_sign(fc, flo) {
+                lo = candidate
+                flo = fc
+            } else {
+                hi = candidate
+                fhi = fc
+            }
+            return .Ok(report(lo, hi, flo, fhi, i + 1, evals, devals, .Residual))
+        }
+        if same_sign(fc, flo) {
+            lo = candidate
+            flo = fc
+        } else {
+            hi = candidate
+            fhi = fc
+        }
+    }
+    .Ok(report(lo, hi, flo, fhi, cfg.max_iter, evals, devals, .IterationLimit))
+}
+
+/// Derivative-free entry point for bisection or secant. Newton configurations
+/// fall back to bisection; use solve with a derivative for Newton proposals.
+pub fn bracketed(lo: f64, hi: f64, cfg: RootConfig,
+                 f: f64 -> Option<f64>) -> Result<RootReport, NumericError> {
+    solve(lo, hi, cfg, f, { _ => Option.None })
+}
+
+@derive(Copy)
+pub struct Sum {
+    priv total: f64,
+    priv correction: f64,
+}
+
+pub fn Sum.new() -> Sum { Sum { total: 0.0, correction: 0.0 } }
+
+/// Neumaier compensated addition; no state is committed after invalid
+/// input or an unrepresentable intermediate.
+pub fn Sum.add(mut s: Sum, x: f64) -> bool {
+    if !x.is_finite() { return false }
+    let t = s.total + x
+    if !t.is_finite() { return false }
+    let d = if s.total.abs() >= x.abs() { (s.total - t) + x } else { (x - t) + s.total }
+    let c = s.correction + d
+    if !c.is_finite() { return false }
+    s.total = t
+    s.correction = c
+    true
+}
+
+pub fn Sum.value(s: Sum) -> Result<f64, NumericError> {
+    let x = s.total + s.correction
+    if !x.is_finite() { return .Err(.NonFinite) }
+    .Ok(x)
+}
+
+pub fn compensated_sum(xs: [f64]) -> Result<f64, NumericError> {
+    let s = Sum.new()
+    for x in xs {
+        if !s.add(x) { return .Err(.NonFinite) }
+    }
+    s.value()
+}
+
+@derive(Copy)
+pub enum IntegralMethod { Trapezoid, Simpson }
+
+@derive(Copy)
+pub struct IntegralReport {
+    pub value: f64,
+    pub evaluations: u64,
+}
+
+/// Uniform composite integration. Simpson requires an even number of
+/// panels. Reversed bounds change sign; zero-width intervals evaluate no
+/// function. This fixed-grid rule provides no error estimate.
+pub fn integrate(a: f64, b: f64, panels: u64, method: IntegralMethod,
+                 f: f64 -> Option<f64>) -> Result<IntegralReport, NumericError> {
+    if !a.is_finite() || !b.is_finite() { return .Err(.InvalidInterval) }
+    if panels == 0 || panels > 1000000 { return .Err(.InvalidPanels) }
+    if (method is .Simpson) && panels % 2 != 0 { return .Err(.InvalidPanels) }
+    if a == b { return .Ok(IntegralReport { value: 0.0, evaluations: 0 }) }
+    let h = (b - a) / panels.to_f64()
+    if !h.is_finite() || h == 0.0 { return .Err(.InvalidInterval) }
+    let s = Sum.new()
+    let previous = a
+    for i in 0..=panels {
+        let x = if i == panels { b } else { a + i.to_f64() * h }
+        if !x.is_finite() { return .Err(.NonFinite) }
+        if i > 0 && ((b > a && x <= previous) || (b < a && x >= previous)) { return .Err(.InvalidInterval) }
+        previous = x
+        let .Some(y) = f(x) else { return .Err(.UndefinedValue) }
+        if !y.is_finite() { return .Err(.NonFinite) }
+        let weight = match method {
+            .Trapezoid => if i == 0 || i == panels { 0.5 } else { 1.0 },
+            .Simpson => if i == 0 || i == panels { 1.0 / 3.0 } else {
+                if i % 2 == 0 { 2.0 / 3.0 } else { 4.0 / 3.0 }
+            },
+        }
+        if !s.add(y * h * weight) { return .Err(.NonFinite) }
+    }
+    match s.value() {
+        .Ok(v) => .Ok(IntegralReport { value: v, evaluations: panels + 1 }),
+        .Err(e) => .Err(e),
+    }
+}
+
+@derive(Copy)
+pub enum Boundary { Reject, Clamp, Linear }
+
+/// Checked piecewise linear interpolation. Validation is O(n), then locate
+/// the bracket in O(log n). Explicit policies apply outside the knot range.
+pub fn interpolate(xs: [f64], ys: [f64], x: f64, boundary: Boundary) -> Result<f64, NumericError> {
+    let n = xs.len()
+    if n < 2 || ys.len() != n { return .Err(.InvalidGrid) }
+    if !x.is_finite() { return .Err(.NonFinite) }
+    for i in 0..n {
+        if !xs[i].is_finite() || !ys[i].is_finite() { return .Err(.NonFinite) }
+        if i > 0 && xs[i] <= xs[i - 1] { return .Err(.InvalidGrid) }
+    }
+    let last = n - 1
+    let lo: u64 = 0
+    let hi = last
+    if x < xs[0] {
+        match boundary {
+            .Reject => return .Err(.OutOfDomain),
+            .Clamp => return .Ok(ys[0]),
+            .Linear => hi = 1,
+        }
+    } else if x > xs[last] {
+        match boundary {
+            .Reject => return .Err(.OutOfDomain),
+            .Clamp => return .Ok(ys[last]),
+            .Linear => lo = last - 1,
+        }
+    } else {
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2
+            if x < xs[mid] { hi = mid } else { lo = mid }
+        }
+    }
+    if x == xs[lo] { return .Ok(ys[lo]) }
+    if x == xs[hi] { return .Ok(ys[hi]) }
+    let width = xs[hi] - xs[lo]
+    let t = (x - xs[lo]) / width
+    if !width.is_finite() || !t.is_finite() { return .Err(.NonFinite) }
+    let y = if t >= 0.0 && t <= 1.0 {
+        ys[lo] * (1.0 - t) + ys[hi] * t
+    } else {
+        ys[lo] + t * (ys[hi] - ys[lo])
+    }
+    if !y.is_finite() { return .Err(.NonFinite) }
+    .Ok(y)
+}

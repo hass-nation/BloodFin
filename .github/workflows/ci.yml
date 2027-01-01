@@ -6,11 +6,6 @@ on:
 permissions:
   contents: read
 jobs:
-  reference:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - run: python3 tools/reference_checks.py
   native:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -43,3 +38,5 @@ jobs:
         run: blood test
       - name: Run native tests
         run: blood test --engine native
+      - name: Native benchmarks
+        run: blood bench --samples 3

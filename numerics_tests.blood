@@ -1,0 +1,150 @@
+namespace bloodfin.numerics
+
+priv fn cfg(method: RootMethod) -> RootConfig {
+    RootConfig { x_tol: 1e-14, f_tol: 1e-12, max_iter: 128, method }
+}
+
+test "bisection respects residual bracket and evaluation counts" {
+    let .Ok(r) = bracketed(0.0, 2.0, cfg(.Bisection)) { x => Option.Some(x * x - 2.0) } else { assert false
+        return }
+    assert r.residual_met()
+    assert (r.root - 2.0f64.sqrt()).abs() < 1e-11
+    assert r.lo <= r.root && r.root <= r.hi
+    assert r.residual.abs() <= 1e-12
+    assert r.evaluations == r.iterations + 2
+    assert r.derivative_evaluations == 0
+}
+
+test "safeguarded secant and Newton converge for cubic" {
+    let .Ok(s) = bracketed(0.0, 4.0, cfg(.Secant)) { x => Option.Some(x * x * x - 7.0) } else { assert false
+        return }
+    let .Ok(n) = solve(0.0, 4.0, cfg(.Newton), { x => Option.Some(x * x * x - 7.0) },
+                       { x => Option.Some(3.0 * x * x) }) else { assert false
+        return }
+    assert s.residual_met() && n.residual_met()
+    assert (s.root - 1.912931182772389).abs() < 1e-10
+    assert (n.root - s.root).abs() < 1e-10
+    assert n.derivative_evaluations > 0
+}
+
+test "Newton fallback when derivative is zero or undefined" {
+    let .Ok(r) = solve(-2.0, 3.0, cfg(.Newton), { x => Option.Some(x - 1.0) },
+                       { _ => Option.Some(0.0) }) else { assert false
+        return }
+    assert r.residual_met()
+    assert (r.root - 1.0).abs() < 1e-10
+    let .Ok(s) = solve(-2.0, 3.0, cfg(.Newton), { x => Option.Some(x - 1.0) },
+                       { _ => Option.None }) else { assert false
+        return }
+    assert s.residual_met()
+}
+
+test "root at endpoint and huge bracket" {
+    let .Ok(r) = bracketed(1.0, 2.0, cfg(.Bisection)) { x => Option.Some(x - 1.0) } else { assert false
+        return }
+    assert r.root == 1.0 && r.iterations == 0 && r.evaluations == 2
+    let .Ok(s) = bracketed(-1e308, 1e308, cfg(.Secant)) { x => Option.Some(x) } else { assert false
+        return }
+    assert s.root == 0.0 && s.residual_met()
+}
+
+test "solver distinguishes nonconvergence and invalid data" {
+    let short = RootConfig { max_iter: 1, ..cfg(.Bisection) }
+    let .Ok(r) = bracketed(0.0, 2.0, short) { x => Option.Some(x * x - 2.0) } else { assert false
+        return }
+    assert r.status is .IterationLimit
+    assert !r.residual_met()
+    assert bracketed(0.0, 1.0, cfg(.Bisection), { x => Option.Some(x + 1.0) }) is .Err(.Unbracketed)
+    assert bracketed(2.0, 1.0, cfg(.Bisection), { x => Option.Some(x) }) is .Err(.InvalidInterval)
+    let bad = RootConfig { f_tol: -1.0, ..cfg(.Bisection) }
+    assert bracketed(0.0, 1.0, bad, { x => Option.Some(x) }) is .Err(.InvalidTolerance)
+    assert bracketed(0.0, 1.0, cfg(.Bisection), { _ => Option.None }) is .Err(.UndefinedValue)
+    assert bracketed(0.0, 1.0, cfg(.Bisection), { _ => Option.Some(std.f64.NAN) }) is .Err(.NonFinite)
+}
+
+test "bracket width alone does not certify discontinuous function" {
+    let c = RootConfig { x_tol: 1e-8, f_tol: 0.0, max_iter: 100, method: .Bisection }
+    let .Ok(r) = bracketed(-1.0, 1.0, c) { x => Option.Some(if x < 0.1 { -1.0 } else { 1.0 }) } else { assert false
+        return }
+    assert r.status is .Bracket
+    assert !r.residual_met()
+    assert r.hi - r.lo <= c.x_tol
+}
+
+test "flat cubic requires residual control" {
+    let c = RootConfig { x_tol: 0.0, f_tol: 1e-20, max_iter: 200, method: .Bisection }
+    let .Ok(r) = bracketed(-0.2, 1.5, c) { x =>
+        let y = x - 0.3
+        Option.Some(y * y * y)
+    } else { assert false
+        return }
+    assert r.residual_met()
+    assert r.residual.abs() <= c.f_tol
+}
+
+test "compensated sum handles cancellation and rejects nonfinite" {
+    let xs: [f64; 3] = [1e16, 1.0, -1e16]
+    assert compensated_sum(xs) is .Ok(1.0)
+    let s = Sum.new()
+    assert s.add(2.0)
+    assert !s.add(std.f64.INFINITY)
+    assert s.value() is .Ok(2.0)
+    let empty: [f64; 0] = []
+    assert compensated_sum(empty) is .Ok(0.0)
+}
+
+test "Simpson integrates cubic and reversed bounds" {
+    let .Ok(r) = integrate(0.0, 2.0, 20, .Simpson) { x => Option.Some(x * x * x) } else { assert false
+        return }
+    assert (r.value - 4.0).abs() < 1e-12
+    assert r.evaluations == 21
+    let .Ok(s) = integrate(2.0, 0.0, 20, .Simpson) { x => Option.Some(x * x * x) } else { assert false
+        return }
+    assert (s.value + 4.0).abs() < 1e-12
+}
+
+test "trapezoid integrates linear and Simpson converges on sine" {
+    let .Ok(r) = integrate(-1.0, 3.0, 10, .Trapezoid) { x => Option.Some(2.0 * x + 1.0) } else { assert false
+        return }
+    assert (r.value - 12.0).abs() < 1e-12
+    let .Ok(coarse) = integrate(0.0, std.f64.PI, 10, .Simpson) { x => Option.Some(x.sin()) } else { assert false
+        return }
+    let .Ok(fine) = integrate(0.0, std.f64.PI, 100, .Simpson) { x => Option.Some(x.sin()) } else { assert false
+        return }
+    assert (fine.value - 2.0).abs() < 2e-8
+    assert (fine.value - 2.0).abs() < (coarse.value - 2.0).abs()
+}
+
+test "integration input and grid validation" {
+    assert integrate(0.0, 1.0, 3, .Simpson, { x => Option.Some(x) }) is .Err(.InvalidPanels)
+    assert integrate(0.0, 1.0, 0, .Trapezoid, { x => Option.Some(x) }) is .Err(.InvalidPanels)
+    assert integrate(0.0, 1.0, 2, .Simpson, { _ => Option.None }) is .Err(.UndefinedValue)
+    assert integrate(0.0, 1.0, 2, .Simpson, { _ => Option.Some(std.f64.INFINITY) }) is .Err(.NonFinite)
+    let .Ok(r) = integrate(2.0, 2.0, 2, .Simpson) { _ => Option.None } else { assert false
+        return }
+    assert r.value == 0.0 && r.evaluations == 0
+}
+
+test "interpolation exact knots linear segments and boundary choices" {
+    let xs: [f64; 3] = [1.0, 2.0, 4.0]
+    let ys: [f64; 3] = [10.0, 20.0, 0.0]
+    assert interpolate(xs, ys, 1.0, .Reject) is .Ok(10.0)
+    assert interpolate(xs, ys, 2.0, .Reject) is .Ok(20.0)
+    assert interpolate(xs, ys, 3.0, .Reject) is .Ok(10.0)
+    assert interpolate(xs, ys, 4.0, .Reject) is .Ok(0.0)
+    assert interpolate(xs, ys, 0.0, .Reject) is .Err(.OutOfDomain)
+    assert interpolate(xs, ys, 5.0, .Clamp) is .Ok(0.0)
+    assert interpolate(xs, ys, 5.0, .Linear) is .Ok(-10.0)
+    assert interpolate(xs, ys, 0.0, .Linear) is .Ok(0.0)
+}
+
+test "interpolation rejects duplicate unordered and nonfinite grids" {
+    let xs: [f64; 3] = [1.0, 1.0, 2.0]
+    let ys: [f64; 3] = [10.0, 20.0, 30.0]
+    assert interpolate(xs, ys, 1.0, .Reject) is .Err(.InvalidGrid)
+    let wrong: [f64; 2] = [2.0, 1.0]
+    assert interpolate(wrong, wrong, 1.0, .Reject) is .Err(.InvalidGrid)
+    assert interpolate(wrong, ys, 1.0, .Reject) is .Err(.InvalidGrid)
+    let nan: [f64; 2] = [1.0, std.f64.NAN]
+    assert interpolate(nan, nan, 1.0, .Reject) is .Err(.NonFinite)
+}

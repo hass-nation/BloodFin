@@ -1,0 +1,38 @@
+namespace bloodfin.benchmarks
+
+/// Return a checksum, using black_box to avoid constant folding.
+pub fn bench_root_secant(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 0
+    let cfg = bloodfin.numerics.RootConfig {
+        x_tol: 1e-14, f_tol: 1e-12, max_iter: 128, method: .Secant
+    }
+    while b.step() {
+        let target = 2.0f64.black_box()
+        let r = bloodfin.numerics.bracketed(0.0, 2.0, cfg) { x => Option.Some(x * x - target) }
+        if r is .Ok(v) { count = count.wrapping_add(v.evaluations.black_box()) }
+    }
+    count
+}
+
+pub fn bench_simpson_128(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 0
+    while b.step() {
+        let upper = std.f64.PI.black_box()
+        let r = bloodfin.numerics.integrate(0.0, upper, 128, .Simpson) { x => Option.Some(x.sin()) }
+        if r is .Ok(v) { count = count.wrapping_add(v.value.to_bits().black_box()) }
+    }
+    count
+}
+
+pub fn bench_implied_volatility(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 0
+    let p = bloodfin.pricing.European {
+        spot: 100.0, strike: 100.0, years: 1.0, rate: 0.05, dividend: 0.02, volatility: 0.2
+    }
+    while b.step() {
+        let target = 9.227005508154036f64.black_box()
+        let v = bloodfin.pricing.implied_volatility(.Call, p, target, 5.0, 1e-10) ?? -1.0
+        count = count.wrapping_add(v.to_bits().black_box())
+    }
+    count
+}

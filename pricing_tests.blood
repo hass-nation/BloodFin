@@ -85,3 +85,25 @@ test "implied volatility roundtrips and bounds" {
     assert implied_volatility(.Call, p, 50.0, 0.1, 1e-10) is .None
 }
 
+
+test "300 scenario price bound and parity sweep" {
+    let scenarios: u64 = 0
+    for spot in [50.0f64, 80.0, 100.0, 120.0, 200.0] {
+        for years in [0.02f64, 0.25, 1.0, 5.0] {
+            for rate in [-0.02f64, 0.0, 0.05] {
+                for sigma in [0.01f64, 0.1, 0.2, 0.5, 2.0] {
+                    let p = European { spot, years, rate, volatility: sigma, ..example() }
+                    let a = spot * (-p.dividend * years).exp()
+                    let b = p.strike * (-rate * years).exp()
+                    let c = price(.Call, p) ?? -1.0
+                    let put = price(.Put, p) ?? -1.0
+                    assert c >= (a - b).max(0.0) - 1e-12 && c <= a + 1e-12
+                    assert put >= (b - a).max(0.0) - 1e-12 && put <= b + 1e-12
+                    assert (c - put - (a - b)).abs() <= 1e-10
+                    scenarios += 1
+                }
+            }
+        }
+    }
+    assert scenarios == 300
+}
