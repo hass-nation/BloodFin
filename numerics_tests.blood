@@ -1,5 +1,9 @@
 namespace bloodfin.numerics
 
+priv fn value_is(r: Result<f64, NumericError>, expected: f64) -> bool {
+    match r { .Ok(x) => x == expected, .Err(_) => false }
+}
+
 priv fn cfg(method: RootMethod) -> RootConfig {
     RootConfig { x_tol: 1e-14, f_tol: 1e-12, max_iter: 128, method }
 }
@@ -84,13 +88,13 @@ test "flat cubic requires residual control" {
 
 test "compensated sum handles cancellation and rejects nonfinite" {
     let xs: [f64; 3] = [1e16, 1.0, -1e16]
-    assert compensated_sum(xs) is .Ok(1.0)
+    assert value_is(compensated_sum(xs), 1.0)
     let s = Sum.new()
     assert s.add(2.0)
     assert !s.add(std.f64.INFINITY)
-    assert s.value() is .Ok(2.0)
+    assert value_is(s.value(), 2.0)
     let empty: [f64; 0] = []
-    assert compensated_sum(empty) is .Ok(0.0)
+    assert value_is(compensated_sum(empty), 0.0)
 }
 
 test "Simpson integrates cubic and reversed bounds" {
@@ -128,14 +132,14 @@ test "integration input and grid validation" {
 test "interpolation exact knots linear segments and boundary choices" {
     let xs: [f64; 3] = [1.0, 2.0, 4.0]
     let ys: [f64; 3] = [10.0, 20.0, 0.0]
-    assert interpolate(xs, ys, 1.0, .Reject) is .Ok(10.0)
-    assert interpolate(xs, ys, 2.0, .Reject) is .Ok(20.0)
-    assert interpolate(xs, ys, 3.0, .Reject) is .Ok(10.0)
-    assert interpolate(xs, ys, 4.0, .Reject) is .Ok(0.0)
+    assert value_is(interpolate(xs, ys, 1.0, .Reject), 10.0)
+    assert value_is(interpolate(xs, ys, 2.0, .Reject), 20.0)
+    assert value_is(interpolate(xs, ys, 3.0, .Reject), 10.0)
+    assert value_is(interpolate(xs, ys, 4.0, .Reject), 0.0)
     assert interpolate(xs, ys, 0.0, .Reject) is .Err(.OutOfDomain)
-    assert interpolate(xs, ys, 5.0, .Clamp) is .Ok(0.0)
-    assert interpolate(xs, ys, 5.0, .Linear) is .Ok(-10.0)
-    assert interpolate(xs, ys, 0.0, .Linear) is .Ok(0.0)
+    assert value_is(interpolate(xs, ys, 5.0, .Clamp), 0.0)
+    assert value_is(interpolate(xs, ys, 5.0, .Linear), -10.0)
+    assert value_is(interpolate(xs, ys, 0.0, .Linear), 0.0)
 }
 
 test "interpolation rejects duplicate unordered and nonfinite grids" {
@@ -147,4 +151,28 @@ test "interpolation rejects duplicate unordered and nonfinite grids" {
     assert interpolate(wrong, ys, 1.0, .Reject) is .Err(.InvalidGrid)
     let nan: [f64; 2] = [1.0, std.f64.NAN]
     assert interpolate(nan, nan, 1.0, .Reject) is .Err(.NonFinite)
+}
+
+test "representational stagnation detected on adjacent floats" {
+    let lo = 1.0f64
+    let hi = std.f64.from_bits(lo.to_bits() + 1u64)
+    let c = RootConfig { x_tol: 0.0, f_tol: 0.0, max_iter: 100, method: .Bisection }
+    let .Ok(r) = bracketed(lo, hi, c) { x => Option.Some(if x == lo { -1.0 } else { 1.0 }) } else { assert false
+        return }
+    assert r.status is .Stalled
+    assert !r.residual_met()
+}
+
+test "invalid iteration limits and invalid interior samples" {
+    let c = RootConfig { max_iter: 0, ..cfg(.Bisection) }
+    assert bracketed(-1.0, 1.0, c, { x => Option.Some(x) }) is .Err(.InvalidLimit)
+    assert bracketed(-1.0, 1.0, cfg(.Bisection), { x =>
+        if x == 0.0 { Option.None } else { Option.Some(x) }
+    }) is .Err(.UndefinedValue)
+}
+
+test "interpolation handles opposing large ordinates without overflowing" {
+    let xs: [f64; 2] = [0.0, 1.0]
+    let ys: [f64; 2] = [-1e308, 1e308]
+    assert value_is(interpolate(xs, ys, 0.5, .Reject), 0.0)
 }

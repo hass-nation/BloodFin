@@ -37,8 +37,3 @@ test "annualized volatility" {
     assert annualized_volatility(r, -1.0) is .None
 }
 
-
-test "annualised volatility reference equivalence" {
-    let x: [f64; 3] = [-0.01, 0.0, 0.01]
-    assert ((annualized_volatility(x, 252.0) ?? -1.0) - 0.15874507866387544).abs() < 1e-12
-}

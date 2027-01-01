@@ -26,4 +26,4 @@ Require at least two finite, strictly increasing knots and finite ordinates. Fin
 
 Native tests use mathematical reference values, invariants and explicit failure cases. The former Python-only sweep has been replaced by the equivalent 300-scenario native pricing parity/bounds sweep; all baseline reference values and Greeks checks are retained. Baseline Python reference method and historical CI remain in Git history. No Python package/runtime is required.
 
-Benchmark using `blood bench --samples 3` on the pinned compiler. Three independent workloads report the tool's runtime and allocation statistics. Runner measurements are informational, not a claim of outperforming other libraries. Record environment and reproducibility details in changelog before release.
+Benchmark using `blood bench --samples 3` on the pinned compiler. Seven independent workloads report the tool's runtime and allocation statistics. Runner measurements are informational, not a claim of outperforming other libraries. Record environment and reproducibility details in changelog before release.
