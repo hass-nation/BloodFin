@@ -1,0 +1,39 @@
+namespace bloodfin.stats
+
+test "Welford sample and population variance" {
+    let xs: [f64; 8] = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]
+    let .Some(m) = moments(xs) else { assert false
+        return }
+    assert m.count == 8
+    assert (m.mean - 5.0).abs() < 1e-12
+    assert (m.population_variance - 4.0).abs() < 1e-12
+    assert ((m.sample_variance ?? -1.0) - 32.0 / 7.0).abs() < 1e-12
+}
+
+test "single sample and invalid inputs" {
+    let one: [f64; 1] = [3.0]
+    let .Some(m) = moments(one) else { assert false
+        return }
+    assert m.population_variance == 0.0
+    assert m.sample_variance is .None
+    assert annualized_volatility(one, 252.0) is .None
+    let invalid: [f64; 2] = [1.0, std.f64.NAN]
+    assert moments(invalid) is .None
+    let empty: [f64; 0] = []
+    assert moments(empty) is .None
+}
+
+test "log returns compose" {
+    let a = log_return(100.0, 105.0) ?? -1.0
+    let b = log_return(105.0, 110.0) ?? -1.0
+    let c = log_return(100.0, 110.0) ?? -1.0
+    assert (a + b - c).abs() < 1e-12
+    assert log_return(0.0, 1.0) is .None
+}
+
+test "annualized volatility" {
+    let r: [f64; 3] = [-0.01, 0.0, 0.01]
+    assert ((annualized_volatility(r, 252.0) ?? -1.0) - 0.15874507866387544).abs() < 1e-12
+    assert annualized_volatility(r, -1.0) is .None
+}
+

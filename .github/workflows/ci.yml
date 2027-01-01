@@ -1,0 +1,45 @@
+name: BloodFin CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/reference_checks.py
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood release
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang --version
+          ver=0.0.28
+          archive="blood-$ver-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$ver"
+          dir="$RUNNER_TEMP/blood-install"
+          mkdir -p "$dir"
+          cd "$dir"
+          curl --fail --silent --show-error --location "$base/$archive" -o "$archive"
+          curl --fail --silent --show-error --location "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          grep -F "  $archive" SHA256SUMS.txt > archive.sha256
+          sha256sum --check archive.sha256
+          tar -xzf "$archive"
+          binary="$(find "$dir" -type f -name blood -print -quit)"
+          test -n "$binary"
+          dirname "$binary" >> "$GITHUB_PATH"
+      - name: Check compiler and package
+        run: |
+          blood --version
+          blood check
+      - name: Run VM tests
+        run: blood test
+      - name: Run native tests
+        run: blood test --engine native
