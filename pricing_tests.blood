@@ -22,7 +22,7 @@ test "Black Scholes dividend adjusted reference" {
 test "put call parity and monotonicity" {
     let p = example()
     let parity = p.spot * (-p.dividend * p.years).exp() - p.strike * (-p.rate * p.years).exp()
-    for sigma in [0.01, 0.1, 0.2, 0.5, 2.0] {
+    for sigma in [0.01f64, 0.1, 0.2, 0.5, 2.0] {
         let x = European { volatility: sigma, ..p }
         let c = price(.Call, x) ?? -1.0
         let put = price(.Put, x) ?? -1.0
@@ -72,7 +72,7 @@ test "analytic greeks match central differences" {
 
 test "implied volatility roundtrips and bounds" {
     let p = example()
-    for sigma in [0.1, 0.2, 0.7, 1.5] {
+    for sigma in [0.1f64, 0.2, 0.7, 1.5] {
         let x = European { volatility: sigma, ..p }
         for side in [Side.Call, Side.Put] {
             let target = price(side, x) ?? -1.0

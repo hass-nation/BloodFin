@@ -24,7 +24,7 @@ pub fn moments(xs: [f64]) -> Option<Moments> {
         if !mean.is_finite() || !m2.is_finite() { return .None }
     }
     let pop = m2.max(0.0) / count.to_f64()
-    let sample = if count > 1 { Option.Some(m2.max(0.0) / (count - 1).to_f64()) } else { .None }
+    let sample: Option<f64> = if count > 1 { Option.Some(m2.max(0.0) / (count - 1).to_f64()) } else { .None }
     .Some(Moments { count, mean, population_variance: pop, sample_variance: sample })
 }
 
