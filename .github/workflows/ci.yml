@@ -39,4 +39,7 @@ jobs:
       - name: Run native tests
         run: blood test --engine native
       - name: Native benchmarks
-        run: blood bench --samples 3
+        run: |
+          uname -m
+          lscpu
+          blood bench --samples 3
