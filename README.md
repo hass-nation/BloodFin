@@ -1,5 +1,9 @@
 # BloodFin
 
+[![BloodFin CI](https://github.com/hass-nation/BloodFin/actions/workflows/ci.yml/badge.svg)](https://github.com/hass-nation/BloodFin/actions/workflows/ci.yml)
+
+MIT-licensed experimental research software.
+
 Experimental quantitative finance research library written natively in Blood.
 No external runtime dependencies, networking or trading execution.
 
@@ -12,7 +16,7 @@ No external runtime dependencies, networking or trading execution.
 - Normal PDF/CDF using Blood standard-library math.
 - Native Blood test suites and independently computed Python reference checks.
 
-**Status: development snapshot, not a validated or production release.** The Blood compiler was unavailable in the development environment, so the native source and tests have not been compiled or run. Python checks validate the reference mathematics only. Blood itself is pre-alpha; do not use this with real money.
+**Status: development snapshot, not a production release.** GitHub CI verified Blood 0.0.28 on Ubuntu 24.04: package check passed, 11/11 VM tests passed, 11/11 native tests passed, and 6/6 Python reference tests passed. The Python checks validate reference mathematics independently; they do not execute Blood. See [CI run #2](https://github.com/hass-nation/BloodFin/actions/runs/53095841927). Blood itself is pre-alpha; do not use this with real money.
 
 ## Build and test
 
@@ -47,7 +51,7 @@ for options whose price rounds to an arbitrage bound.
 
 ## Roadmap
 
-1. Compile and test on the pinned Blood release; resolve API and syntax incompatibilities.
+1. Baseline complete: compile and test on the pinned Blood release; CI verifies both engines.
 2. Differential test against established pricing libraries, benchmark VM/native, and add CI.
 3. Add discount curves, day-count conventions, bonds and rate instruments.
 4. Add Monte Carlo reproducibility, numerical integration and portfolio risk.
