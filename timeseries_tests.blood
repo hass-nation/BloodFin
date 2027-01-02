@@ -1,0 +1,181 @@
+namespace bloodfin.timeseries
+
+priv fn time_near(a:f64,b:f64,tol:f64)->bool{(a-b).abs()<=tol}
+priv fn time_value(r:Result<f64,SeriesError>,b:f64,tol:f64)->bool{
+    match r{.Ok(a)=>time_near(a,b,tol),.Err(_)=>false}
+}
+
+test "rolling warmup full and circular eviction" {
+    let .Ok(w)=RollingWindow.new(3) else {assert false
+        return}
+    assert w.len()==0
+    assert w.summary() is .Err(.InsufficientData)
+    let .Ok(a)=w.push(1.0) else {assert false
+        return}
+    assert a.end_index==0
+    assert a.count==1
+    assert a.sample_variance is .None
+    let .Ok(b)=w.push(2.0) else {assert false
+        return}
+    assert b.count==2
+    assert time_near(b.mean,1.5,1e-12)
+    let .Ok(c)=w.push(3.0) else {assert false
+        return}
+    assert c.end_index==2
+    assert c.count==3
+    assert time_near(c.mean,2.0,1e-12)
+    assert time_near(c.sample_variance ?? -1.0,1.0,1e-12)
+    let .Ok(d)=w.push(4.0) else {assert false
+        return}
+    assert d.end_index==3
+    assert d.count==3
+    assert time_near(d.mean,3.0,1e-12)
+    assert time_near(d.population_variance,2.0/3.0,1e-12)
+}
+
+test "window one replaces observation without variance drift" {
+    let .Ok(w)=RollingWindow.new(1) else {assert false
+        return}
+    let .Ok(a)=w.push(1e308) else {assert false
+        return}
+    let .Ok(b)=w.push(-1e308) else {assert false
+        return}
+    assert a.population_variance==0.0
+    assert b.mean == -1e308
+    assert b.sample_variance is .None
+    assert b.end_index==1
+}
+
+test "rolling removes large outlier using rebase" {
+    let .Ok(w)=RollingWindow.new(3) else {assert false
+        return}
+    assert w.push(1e100) is .Ok(_)
+    assert w.push(1.0) is .Ok(_)
+    assert w.push(2.0) is .Ok(_)
+    let .Ok(s)=w.push(3.0) else {assert false
+        return}
+    assert time_near(s.mean,2.0,1e-12)
+    assert time_near(s.sample_variance ?? -1.0,1.0,1e-12)
+}
+
+test "rolling rejection is transactional" {
+    let .Ok(w)=RollingWindow.new(2) else {assert false
+        return}
+    assert w.push(1.0) is .Ok(_)
+    assert w.push(std.f64.NAN) is .Err(.NonFinite)
+    assert w.push(1e308) is .Err(.NonFinite)
+    assert w.len()==1
+    let .Ok(a)=w.push(3.0) else {assert false
+        return}
+    assert a.count==2
+    assert a.end_index==1
+    assert time_near(a.mean,2.0,1e-12)
+}
+
+test "rolling batch emits only complete windows" {
+    let xs:[f64;5]=[1.0,2.0,3.0,4.0,5.0]
+    let .Ok(v)=rolling_moments(xs,3) else {assert false
+        return}
+    assert v.len()==3
+    for i in 0..3u64 {
+        assert v[i].end_index==i+2
+        assert time_near(v[i].mean,i.to_f64()+2.0,1e-12)
+        assert time_near(v[i].sample_variance ?? -1.0,1.0,1e-12)
+    }
+    assert rolling_moments(xs,0) is .Err(.InvalidWindow)
+    assert rolling_moments(xs,6) is .Err(.InsufficientData)
+}
+
+test "rolling repeated direct recomputation on deterministic values" {
+    let xs=Vec.with_capacity<f64>(120)
+    for i in 0..120u64 {xs.push((i%17).to_f64()*0.25-(i%7).to_f64())}
+    let .Ok(out)=rolling_moments(xs,13) else {assert false
+        return}
+    for i in 0..out.len() {
+        let s=bloodfin.stats.RunningMoments.new()
+        for j in i..i+13 {assert s.push(xs[j]) is .Ok(_)}
+        let .Ok(m)=s.summary() else {assert false
+            return}
+        assert time_near(out[i].mean,m.mean,1e-12)
+        assert time_near(out[i].population_variance,m.population_variance,1e-12)
+    }
+}
+
+test "rolling large offset preserves variance against recomputation" {
+    let xs=Vec.with_capacity<f64>(75)
+    for i in 0..75u64 {xs.push(1e12+(i%7).to_f64()-3.0)}
+    let .Ok(out)=rolling_moments(xs,9) else {assert false
+        return}
+    for i in 0..out.len() {
+        let s=bloodfin.stats.RunningMoments.new()
+        for j in i..i+9 {assert s.push(xs[j]) is .Ok(_)}
+        let .Ok(m)=s.summary() else {assert false
+            return}
+        assert time_near(out[i].mean,m.mean,0.002)
+        assert time_near(out[i].population_variance,m.population_variance,0.005)
+    }
+}
+
+test "simple and log financial returns" {
+    assert time_value(price_return(100.0,110.0,.Simple),0.1,1e-15)
+    assert time_value(price_return(100.0,90.0,.Simple),-0.1,1e-15)
+    let .Ok(a)=price_return(100.0,105.0,.Log) else {assert false
+        return}
+    let .Ok(b)=price_return(105.0,110.0,.Log) else {assert false
+        return}
+    assert time_value(price_return(100.0,110.0,.Log),a+b,1e-15)
+    let tiny=1.0000000000000002-1.0
+    assert time_value(price_return(1.0,1.0000000000000002,.Log),tiny,1e-30)
+}
+
+test "series returns strict positive and finite prices" {
+    let xs:[f64;3]=[100.0,110.0,99.0]
+    let .Ok(rs)=returns(xs,.Simple) else {assert false
+        return}
+    assert rs.len()==2
+    assert time_near(rs[0],0.1,1e-15)
+    assert time_near(rs[1],-0.1,1e-15)
+    assert price_return(0.0,1.0,.Log) is .Err(.NonPositivePrice)
+    assert price_return(1.0,std.f64.NAN,.Simple) is .Err(.NonFinite)
+    let one:[f64;1]=[1.0]
+    assert returns(one,.Log) is .Err(.InsufficientData)
+}
+
+test "rolling annualized volatility uses sample variance" {
+    let rs:[f64;4]=[-0.01,0.0,0.01,0.02]
+    let .Ok(v)=rolling_volatility(rs,3,252.0) else {assert false
+        return}
+    assert v.len()==2
+    assert v[0].end_index==2
+    assert v[1].end_index==3
+    assert time_near(v[0].annualized,0.15874507866387544,1e-12)
+    assert time_near(v[1].annualized,0.15874507866387544,1e-12)
+    assert rolling_volatility(rs,1,252.0) is .Err(.InvalidWindow)
+    assert rolling_volatility(rs,3,0.0) is .Err(.InvalidAnnualization)
+}
+
+test "EMA initial seed and alpha boundaries" {
+    let xs:[f64;3]=[2.0,4.0,8.0]
+    let .Ok(v)=exponential_moving_average(xs,0.5) else {assert false
+        return}
+    assert v[0]==2.0
+    assert v[1]==3.0
+    assert v[2]==5.5
+    let .Ok(a)=exponential_moving_average(xs,1.0) else {assert false
+        return}
+    assert a[2]==8.0
+    assert exponential_moving_average(xs,0.0) is .Err(.InvalidAlpha)
+}
+
+test "regular timestamp grid rejects missing duplicate and reversed times" {
+    let good:[u64;4]=[100,160,220,280]
+    let missing:[u64;4]=[100,160,280,340]
+    let duplicate:[u64;4]=[100,160,160,220]
+    let reverse:[u64;4]=[100,160,150,210]
+    assert validate_regular_grid(good,4,60) is .Ok(4)
+    assert validate_regular_grid(good,3,60) is .Err(.LengthMismatch)
+    assert validate_regular_grid(missing,4,60) is .Err(.IrregularGrid)
+    assert validate_regular_grid(duplicate,4,60) is .Err(.IrregularGrid)
+    assert validate_regular_grid(reverse,4,60) is .Err(.IrregularGrid)
+    assert validate_regular_grid(good,4,0) is .Err(.IrregularGrid)
+}

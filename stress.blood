@@ -1,0 +1,98 @@
+namespace bloodfin.stress
+
+@derive(Copy)
+pub enum StressError{InvalidShape,InvalidInput,NonFinite,PricingFailure,RiskFailure}
+pub struct ScenarioReport{
+    pub scenario_pnl:Vec<f64>,pub instrument_pnl:bloodfin.linalg.Matrix,
+    pub worst_index:u64,pub worst_pnl:f64,pub best_index:u64,pub best_pnl:f64,
+}
+pub struct FactorReport{pub exposures:Vec<f64>,pub marginal_variance:Vec<f64>,pub variance_contributions:Vec<f64>,pub variance:f64}
+
+priv fn validated(xs:[f64])->bool{for v in xs{if !v.is_finite(){return false}}
+    true}
+
+// Rows of sensitivities are instruments, columns are factors. Shock rows
+// are scenarios; gamma matrix contains only own-factor second derivatives.
+// Quantities are signed units. Inputs must use consistent shock units.
+pub fn scenarios(delta:bloodfin.linalg.Matrix,gamma:bloodfin.linalg.Matrix,quantities:[f64],shocks:bloodfin.linalg.Matrix)->Result<ScenarioReport,StressError>{
+    let n=delta.rows()
+    let f=delta.cols()
+    if gamma.rows()!=n || gamma.cols()!=f || quantities.len()!=n || shocks.cols()!=f || shocks.rows()>4000000/n{return .Err(.InvalidShape)}
+    if !validated(quantities){return .Err(.InvalidInput)}
+    let .Ok(contributions)=bloodfin.linalg.Matrix.zeros(shocks.rows(),n)else{return .Err(.InvalidShape)}
+    let pnl=Vec.new<f64>()
+    let worst=0.0
+    let best=0.0
+    let wi:u64=0
+    let bi:u64=0
+    for i in 0..shocks.rows(){
+        let total=bloodfin.numerics.Sum.new()
+        for j in 0..n{
+            let s=bloodfin.numerics.Sum.new()
+            for k in 0..f{
+                let .Ok(x)=shocks.get(i,k)else{return .Err(.InvalidShape)}
+                let .Ok(d)=delta.get(j,k)else{return .Err(.InvalidShape)}
+                let .Ok(g)=gamma.get(j,k)else{return .Err(.InvalidShape)}
+                if !s.add(x*(d+0.5*g*x)){return .Err(.NonFinite)}
+            }
+            let .Ok(unit)=s.value()else{return .Err(.NonFinite)}
+            let v=quantities[j]*unit
+            if !total.add(v) || contributions.set(i,j,v) is .Err(_){return .Err(.NonFinite)}
+        }
+        let .Ok(v)=total.value()else{return .Err(.NonFinite)}
+        pnl.push(v)
+        if i==0 || v<worst{worst=v
+            wi=i}
+        if i==0 || v>best{best=v
+            bi=i}
+    }
+    .Ok(ScenarioReport{scenario_pnl:pnl,instrument_pnl:contributions,worst_index:wi,worst_pnl:worst,best_index:bi,best_pnl:best})
+}
+pub fn ScenarioReport.tail(r:ScenarioReport,probabilities:[f64],confidence:f64)->Result<bloodfin.risk.HistoricalRisk,StressError>{
+    let losses=Vec.new<f64>()
+    for x in r.scenario_pnl{losses.push(-x)}
+    match bloodfin.risk.weighted_historical(losses,probabilities,confidence){.Ok(v)=>.Ok(v),.Err(_)=>.Err(.RiskFailure)}
+}
+
+// Aggregate sensitivities and Euler contributions of linear factor variance.
+// Covariance must be symmetric positive definite (Cholesky gate).
+pub fn factor_variance(delta:bloodfin.linalg.Matrix,quantities:[f64],cov:bloodfin.linalg.Matrix,tolerance:f64)->Result<FactorReport,StressError>{
+    if delta.rows()!=quantities.len() || delta.cols()!=cov.rows() || cov.rows()!=cov.cols(){return .Err(.InvalidShape)}
+    if !validated(quantities) || !tolerance.is_finite() || tolerance<=0.0{return .Err(.InvalidInput)}
+    let exposure=match bloodfin.linalg.matvec(delta.transpose(),quantities){.Ok(v)=>v,.Err(_)=>return .Err(.NonFinite)}
+    // Validation is explicit: no implicit covariance repair.
+    if bloodfin.linalg.cholesky(cov,tolerance) is .Err(_){return .Err(.InvalidInput)}
+    let .Ok(marginal)=bloodfin.linalg.matvec(cov,exposure)else{return .Err(.NonFinite)}
+    let .Ok(variance)=bloodfin.linalg.dot(exposure,marginal)else{return .Err(.NonFinite)}
+    if variance<0.0{return .Err(.NonFinite)}
+    let contribution=Vec.new<f64>()
+    for i in 0..exposure.len(){
+        let v=exposure[i]*marginal[i]
+        if !v.is_finite(){return .Err(.NonFinite)}
+        contribution.push(v)
+    }
+    .Ok(FactorReport{exposures:exposure,marginal_variance:marginal,variance_contributions:contribution,variance})
+}
+
+@derive(Copy)
+pub struct OptionShock{pub spot:f64,pub volatility:f64,pub rate:f64,pub dividend:f64,pub years:f64}
+@derive(Copy)
+pub struct OptionStress{pub baseline:f64,pub shocked:f64,pub pnl:f64,pub delta_gamma_pnl:Option<f64>}
+pub fn option_stress(side:bloodfin.pricing.Side,p:bloodfin.pricing.European,quantity:f64,shock:OptionShock)->Result<OptionStress,StressError>{
+    if !quantity.is_finite() || !validated([shock.spot,shock.volatility,shock.rate,shock.dividend,shock.years]){return .Err(.InvalidInput)}
+    let .Some(base)=bloodfin.pricing.price(side,p)else{return .Err(.PricingFailure)}
+    let shocked=bloodfin.pricing.European{spot:p.spot+shock.spot,volatility:p.volatility+shock.volatility,rate:p.rate+shock.rate,dividend:p.dividend+shock.dividend,years:p.years+shock.years,..p}
+    let .Some(v)=bloodfin.pricing.price(side,shocked)else{return .Err(.PricingFailure)}
+    let pnl=quantity*(v-base)
+    if !pnl.is_finite(){return .Err(.NonFinite)}
+    // Provided only when dividend yield is unchanged; other cross/second
+    // derivatives are omitted. Theta is negative derivative of time to maturity.
+    let approx:Option<f64>=.None
+    if shock.dividend==0.0{
+        if bloodfin.pricing.greeks(side,p) is .Some(g){
+            let a=quantity*(g.delta*shock.spot+0.5*g.gamma*shock.spot*shock.spot+g.vega*shock.volatility+g.rho*shock.rate-g.theta*shock.years)
+            if a.is_finite(){approx=.Some(a)}
+        }
+    }
+    .Ok(OptionStress{baseline:base,shocked:v,pnl,delta_gamma_pnl:approx})
+}

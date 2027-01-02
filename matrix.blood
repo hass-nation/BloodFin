@@ -1,0 +1,183 @@
+namespace bloodfin.linalg
+
+@derive(Copy)
+pub enum LinearError { InvalidShape, SizeLimit, DimensionMismatch, Bounds, NonFinite, Empty, Singular, NotPositiveDefinite, RankDeficient, InvalidTolerance, NotSymmetric }
+
+pub struct Matrix {
+    priv nrows: u64,
+    priv ncols: u64,
+    priv data: Vec<f64>,
+}
+
+// Limit dense allocations to 4 million cells (~32 MB of f64 payload).
+priv fn cell_count(rows: u64, cols: u64) -> Result<u64, LinearError> {
+    if rows == 0 || cols == 0 { return .Err(.InvalidShape) }
+    if rows > 4000000 / cols { return .Err(.SizeLimit) }
+    .Ok(rows * cols)
+}
+pub fn Matrix.rows(m: Matrix) -> u64 { m.nrows }
+pub fn Matrix.cols(m: Matrix) -> u64 { m.ncols }
+
+pub fn Matrix.zeros(rows: u64, cols: u64) -> Result<Matrix, LinearError> {
+    match cell_count(rows, cols) {
+        .Err(e) => .Err(e),
+        .Ok(n) => .Ok(Matrix { nrows: rows, ncols: cols, data: Vec.filled<f64>(n, 0.0) }),
+    }
+}
+pub fn Matrix.from_row_major(rows: u64, cols: u64, xs: [f64]) -> Result<Matrix, LinearError> {
+    let .Ok(n) = cell_count(rows, cols) else {
+        if rows == 0 || cols == 0 { return .Err(.InvalidShape) }
+        return .Err(.SizeLimit)
+    }
+    if xs.len() != n { return .Err(.DimensionMismatch) }
+    for x in xs { if !x.is_finite() { return .Err(.NonFinite) } }
+    .Ok(Matrix { nrows: rows, ncols: cols, data: xs.to_vec() })
+}
+pub fn Matrix.identity(n: u64) -> Result<Matrix, LinearError> {
+    match Matrix.zeros(n, n) {
+        .Err(e) => .Err(e),
+        .Ok(m) => {
+            for i in 0..n { m.data[i * n + i] = 1.0 }
+            .Ok(m)
+        },
+    }
+}
+
+pub fn Matrix.get(m: Matrix, row: u64, col: u64) -> Result<f64, LinearError> {
+    if row >= m.nrows || col >= m.ncols { return .Err(.Bounds) }
+    .Ok(m.data[row * m.ncols + col])
+}
+pub fn Matrix.set(mut m: Matrix, row: u64, col: u64, x: f64) -> Result<f64, LinearError> {
+    if row >= m.nrows || col >= m.ncols { return .Err(.Bounds) }
+    if !x.is_finite() { return .Err(.NonFinite) }
+    m.data[row * m.ncols + col] = x
+    .Ok(x)
+}
+
+pub fn Matrix.to_row_major(m: Matrix) -> Vec<f64> { m.data.clone() }
+
+pub fn Matrix.transpose(m: Matrix) -> Matrix {
+    let data = Vec.filled<f64>(m.data.len(), 0.0)
+    for i in 0..m.nrows {
+        for j in 0..m.ncols { data[j * m.nrows + i] = m.data[i * m.ncols + j] }
+    }
+    Matrix { nrows: m.ncols, ncols: m.nrows, data }
+}
+
+@derive(Copy)
+pub enum ElementOp { Add, Subtract, Multiply }
+
+pub fn elementwise(a: Matrix, b: Matrix, op: ElementOp) -> Result<Matrix, LinearError> {
+    if a.nrows != b.nrows || a.ncols != b.ncols { return .Err(.DimensionMismatch) }
+    let data = Vec.with_capacity<f64>(a.data.len())
+    for i in 0..a.data.len() {
+        let x = a.data[i]
+        let y = b.data[i]
+        let v = match op { .Add => x + y, .Subtract => x - y, .Multiply => x * y }
+        if !v.is_finite() { return .Err(.NonFinite) }
+        data.push(v)
+    }
+    .Ok(Matrix { nrows: a.nrows, ncols: a.ncols, data })
+}
+
+pub fn Matrix.scale(a: Matrix, k: f64) -> Result<Matrix, LinearError> {
+    if !k.is_finite() { return .Err(.NonFinite) }
+    let data = Vec.with_capacity<f64>(a.data.len())
+    for x in a.data {
+        let v = x * k
+        if !v.is_finite() { return .Err(.NonFinite) }
+        data.push(v)
+    }
+    .Ok(Matrix { nrows: a.nrows, ncols: a.ncols, data })
+}
+
+priv fn numeric_sum(s: bloodfin.numerics.Sum) -> Result<f64, LinearError> {
+    match s.value() { .Ok(x) => .Ok(x), .Err(_) => .Err(.NonFinite) }
+}
+
+pub fn dot(xs: [f64], ys: [f64]) -> Result<f64, LinearError> {
+    if xs.len() != ys.len() { return .Err(.DimensionMismatch) }
+    let s = bloodfin.numerics.Sum.new()
+    for i in 0..xs.len() {
+        if !xs[i].is_finite() || !ys[i].is_finite() || !s.add(xs[i] * ys[i]) { return .Err(.NonFinite) }
+    }
+    numeric_sum(s)
+}
+
+// Scaled sum of squares avoids overflowing x*x or underflowing tiny inputs.
+pub fn norm2(xs: [f64]) -> Result<f64, LinearError> {
+    let scale = 0.0
+    let ssq = 0.0
+    for x in xs {
+        if !x.is_finite() { return .Err(.NonFinite) }
+        let a = x.abs()
+        if a > scale {
+            let r = scale / a
+            ssq = 1.0 + ssq * r * r
+            scale = a
+        } else if a > 0.0 {
+            let r = a / scale
+            ssq += r * r
+        }
+    }
+    let v = scale * ssq.sqrt()
+    if !v.is_finite() { return .Err(.NonFinite) }
+    .Ok(v)
+}
+pub fn Matrix.frobenius(m: Matrix) -> Result<f64, LinearError> { norm2(m.data) }
+
+pub fn Matrix.trace(m: Matrix) -> Result<f64, LinearError> {
+    if m.nrows != m.ncols { return .Err(.DimensionMismatch) }
+    let s = bloodfin.numerics.Sum.new()
+    for i in 0..m.nrows { if !s.add(m.data[i * m.ncols + i]) { return .Err(.NonFinite) } }
+    numeric_sum(s)
+}
+
+pub fn matvec(a: Matrix, x: [f64]) -> Result<Vec<f64>, LinearError> {
+    if a.ncols != x.len() { return .Err(.DimensionMismatch) }
+    for v in x { if !v.is_finite() { return .Err(.NonFinite) } }
+    let y = Vec.with_capacity<f64>(a.nrows)
+    for i in 0..a.nrows {
+        let s = bloodfin.numerics.Sum.new()
+        for j in 0..a.ncols { if !s.add(a.data[i*a.ncols+j] * x[j]) { return .Err(.NonFinite) } }
+        match numeric_sum(s) { .Ok(v) => y.push(v), .Err(e) => return .Err(e) }
+    }
+    .Ok(y)
+}
+
+// Original reference dense multiplication. Transposition makes the inner
+// loops contiguous in both operands; compensation controls cancellation.
+pub fn matmul(a: Matrix, b: Matrix) -> Result<Matrix, LinearError> {
+    if a.ncols != b.nrows { return .Err(.DimensionMismatch) }
+    let .Ok(n) = cell_count(a.nrows, b.ncols) else { return .Err(.SizeLimit) }
+    let bt = b.transpose()
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..a.nrows {
+        for j in 0..b.ncols {
+            let s = bloodfin.numerics.Sum.new()
+            for k in 0..a.ncols {
+                if !s.add(a.data[i*a.ncols+k] * bt.data[j*a.ncols+k]) { return .Err(.NonFinite) }
+            }
+            match numeric_sum(s) { .Ok(v) => out.push(v), .Err(e) => return .Err(e) }
+        }
+    }
+    .Ok(Matrix { nrows: a.nrows, ncols: b.ncols, data: out })
+}
+
+pub fn outer(xs: [f64], ys: [f64]) -> Result<Matrix, LinearError> {
+    let .Ok(n) = cell_count(xs.len(), ys.len()) else {
+        if xs.len() == 0 || ys.len() == 0 { return .Err(.InvalidShape) }
+        return .Err(.SizeLimit)
+    }
+    for x in xs { if !x.is_finite() { return .Err(.NonFinite) } }
+    for y in ys { if !y.is_finite() { return .Err(.NonFinite) } }
+    let data = Vec.with_capacity<f64>(n)
+    for x in xs {
+        for y in ys {
+            let v = x * y
+            if !v.is_finite() { return .Err(.NonFinite) }
+            data.push(v)
+        }
+    }
+    .Ok(Matrix { nrows: xs.len(), ncols: ys.len(), data })
+}

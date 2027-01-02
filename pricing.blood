@@ -142,4 +142,3 @@ pub fn implied_volatility(side: Side, p: European, target: f64,
         _ => .None,
     }
 }
-

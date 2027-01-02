@@ -1,0 +1,214 @@
+namespace bloodfin.stats
+
+priv fn close(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+test "running moments empty, singleton and extrema" {
+    let s = RunningMoments.new()
+    assert s.summary() is .Err(.Empty)
+    assert s.extrema() is .Err(.Empty)
+    assert s.push(-4.0) is .Ok(1)
+    let .Ok(m) = s.summary() else { assert false
+        return }
+    assert m.count == 1
+    assert m.mean == -4.0
+    assert m.population_variance == 0.0
+    assert m.sample_variance is .None
+    assert s.push(2.0) is .Ok(2)
+    let .Ok(extremes) = s.extrema() else { assert false
+        return }
+    assert extremes.0 == -4.0
+    assert extremes.1 == 2.0
+}
+
+test "moments partition merge reproduces hand computed reference" {
+    let x: [f64; 4] = [2.0, 4.0, 4.0, 4.0]
+    let y: [f64; 4] = [5.0, 5.0, 7.0, 9.0]
+    let .Ok(a) = running_moments(x) else { assert false
+        return }
+    let .Ok(b) = running_moments(y) else { assert false
+        return }
+    assert a.merge(b) is .Ok(8)
+    let .Ok(m) = a.summary() else { assert false
+        return }
+    assert close(m.mean, 5.0, 1e-12)
+    assert close(m.population_variance, 4.0, 1e-12)
+    assert close(m.sample_variance ?? -1.0, 32.0 / 7.0, 1e-12)
+}
+
+test "moment merge empty identity in both directions" {
+    let a = RunningMoments.new()
+    let b = RunningMoments.new()
+    assert b.push(3.0) is .Ok(1)
+    assert a.merge(b) is .Ok(1)
+    let c = RunningMoments.new()
+    assert a.merge(c) is .Ok(1)
+    let .Ok(m) = a.summary() else { assert false
+        return }
+    assert m.mean == 3.0
+    assert m.count == 1
+}
+
+test "moment rejects nonfinite and overflow without changing state" {
+    let a = RunningMoments.new()
+    assert a.push(3.0) is .Ok(1)
+    assert a.push(std.f64.NAN) is .Err(.NonFinite)
+    assert a.push(1e308) is .Err(.NonFinite)
+    assert a.count() == 1
+    let .Ok(m) = a.summary() else { assert false
+        return }
+    assert m.mean == 3.0
+}
+
+test "moments resist large common offset" {
+    let xs: [f64; 5] = [1e12 - 2.0, 1e12 - 1.0, 1e12, 1e12 + 1.0, 1e12 + 2.0]
+    let .Ok(s) = running_moments(xs) else { assert false
+        return }
+    let .Ok(m) = s.summary() else { assert false
+        return }
+    assert close(m.mean, 1e12, 1e-4)
+    assert close(m.population_variance, 2.0, 1e-10)
+}
+
+test "paired covariance analytical affine reference" {
+    let x: [f64; 4] = [1.0, 2.0, 3.0, 4.0]
+    let y: [f64; 4] = [9.0, 7.0, 5.0, 3.0]
+    let .Ok(c) = covariance(x, y) else { assert false
+        return }
+    assert c.count == 4
+    assert close(c.mean_x, 2.5, 1e-12)
+    assert close(c.mean_y, 6.0, 1e-12)
+    assert close(c.population_covariance, -2.5, 1e-12)
+    assert close(c.sample_covariance ?? 0.0, -10.0 / 3.0, 1e-12)
+    assert close(c.correlation ?? 0.0, -1.0, 1e-12)
+    let .Ok(d) = covariance(y, x) else { assert false
+        return }
+    assert close(d.population_covariance, c.population_covariance, 1e-12)
+}
+
+test "covariance partition merge against direct estimation" {
+    let a = RunningCovariance.new()
+    let b = RunningCovariance.new()
+    assert a.push(1.0, 4.0) is .Ok(1)
+    assert a.push(2.0, 2.0) is .Ok(2)
+    assert b.push(3.0, 5.0) is .Ok(1)
+    assert b.push(4.0, 8.0) is .Ok(2)
+    assert a.merge(b) is .Ok(4)
+    let .Ok(c) = a.summary() else { assert false
+        return }
+    let x: [f64; 4] = [1.0, 2.0, 3.0, 4.0]
+    let y: [f64; 4] = [4.0, 2.0, 5.0, 8.0]
+    let .Ok(d) = covariance(x, y) else { assert false
+        return }
+    assert close(c.population_covariance, 1.875, 1e-12)
+    assert close(c.population_covariance, d.population_covariance, 1e-12)
+    assert close(c.correlation ?? -2.0, d.correlation ?? 2.0, 1e-12)
+}
+
+test "covariance degenerate series and input validation" {
+    let x: [f64; 3] = [1.0, 2.0, 3.0]
+    let y: [f64; 3] = [5.0, 5.0, 5.0]
+    let z: [f64; 2] = [1.0, 2.0]
+    let .Ok(c) = covariance(x, y) else { assert false
+        return }
+    assert c.population_covariance == 0.0
+    assert c.correlation is .None
+    assert covariance(x, z) is .Err(.LengthMismatch)
+    let a = RunningCovariance.new()
+    assert a.push(1.0, 2.0) is .Ok(1)
+    assert a.push(3.0, std.f64.INFINITY) is .Err(.NonFinite)
+    let .Ok(d) = a.summary() else { assert false
+        return }
+    assert d.count == 1
+    assert d.sample_covariance is .None
+    assert d.correlation is .None
+}
+
+test "weighted mean positive weights and scale invariance" {
+    let x: [f64; 3] = [1.0, 4.0, 9.0]
+    let w: [f64; 3] = [1.0, 2.0, 1.0]
+    let v: [f64; 3] = [2.0, 4.0, 2.0]
+    let .Ok(m) = weighted_mean(x, w) else { assert false
+        return }
+    let .Ok(n) = weighted_mean(x, v) else { assert false
+        return }
+    assert close(m, 4.5, 1e-12)
+    assert close(m, n, 1e-12)
+}
+
+test "weighted mean zero negative and overflowing weights" {
+    let x: [f64; 2] = [2.0, 5.0]
+    let z: [f64; 2] = [0.0, 0.0]
+    let n: [f64; 2] = [1.0, -1.0]
+    let b: [f64; 2] = [1e308, 1e308]
+    let w: [f64; 2] = [0.0, 1.0]
+    assert weighted_mean(x, z) is .Err(.Empty)
+    assert weighted_mean(x, n) is .Err(.InvalidWeight)
+    assert weighted_mean(x, b) is .Err(.NonFinite)
+    let .Ok(m) = weighted_mean(x, w) else { assert false
+        return }
+    assert m == 5.0
+}
+
+test "type 7 quantile endpoints and quartiles" {
+    let xs: [f64; 4] = [0.0, 2.0, 4.0, 6.0]
+    let .Ok(q0) = quantile_sorted(xs, 0.0) else { assert false
+        return }
+    let .Ok(q1) = quantile_sorted(xs, 0.25) else { assert false
+        return }
+    let .Ok(q2) = quantile_sorted(xs, 0.5) else { assert false
+        return }
+    let .Ok(q3) = quantile_sorted(xs, 0.75) else { assert false
+        return }
+    let .Ok(q4) = quantile_sorted(xs, 1.0) else { assert false
+        return }
+    assert q0 == 0.0
+    assert q1 == 1.5
+    assert q2 == 3.0
+    assert q3 == 4.5
+    assert q4 == 6.0
+}
+
+test "quantile input validation and singleton" {
+    let x: [f64; 2] = [4.0, 1.0]
+    let y: [f64; 2] = [1.0, std.f64.NAN]
+    let z: [f64; 0] = []
+    let one: [f64; 1] = [4.0]
+    assert quantile_sorted(x, 0.5) is .Err(.Unsorted)
+    assert quantile_sorted(y, 0.5) is .Err(.NonFinite)
+    assert quantile_sorted(z, 0.5) is .Err(.Empty)
+    assert quantile_sorted(one, -0.1) is .Err(.InvalidProbability)
+    let .Ok(q) = quantile_sorted(one, 0.5) else { assert false
+        return }
+    assert q == 4.0
+}
+
+test "in place quantile sorts odd buffer with duplicates" {
+    let xs: [f64; 7] = [7.0, 1.0, 9.0, 2.0, 2.0, -4.0, 5.0]
+    let .Ok(q) = quantile_in_place(mut xs, 0.5) else { assert false
+        return }
+    assert q == 2.0
+    assert xs[0] == -4.0
+    assert xs[6] == 9.0
+    for i in 1..xs.len() { assert xs[i] >= xs[i - 1] }
+}
+
+test "in place quantile validation precedes mutation" {
+    let xs: [f64; 3] = [5.0, 2.0, 1.0]
+    assert quantile_in_place(mut xs, 1.1) is .Err(.InvalidProbability)
+    assert xs[0] == 5.0
+    assert xs[2] == 1.0
+}
+
+test "sorted quantiles monotone over 100 probability steps" {
+    let xs: [f64; 5] = [-9.0, -2.0, 0.0, 1.0, 8.0]
+    let previous = xs[0]
+    for i in 0..=100u64 {
+        let .Ok(q) = quantile_sorted(xs, i.to_f64() / 100.0) else { assert false
+            return }
+        assert q >= previous
+        assert q <= xs[4]
+        previous = q
+    }
+}

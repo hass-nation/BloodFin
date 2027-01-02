@@ -1,0 +1,9 @@
+# Volatility surfaces and sensitivity diagnostics
+
+The surface accepts row-major annualised implied volatilities, positive increasing maturities in years, and a shared strictly increasing grid of log-forward-moneyness k = ln(K/F). It stores total variance w = t*sigma^2. Between adjacent strike knots use linear interpolation of w; interpolate the resulting rows linearly in maturity. Before the first maturity interpolate from w(0,k)=0. This gives flat implied volatility in time between zero and the first row. Implied volatility itself is undefined at zero maturity. Beyond the upper maturity or either strike boundary return an error rather than extrapolating. A single row or column is permitted.
+
+Every column must be nondecreasing in total variance; interpolation uses nonnegative weights, so at each fixed k the time interpolation is also nondecreasing. This does **not** establish butterfly-arbitrage freedom, smoothness, or a fully arbitrage-free surface. The grid is not calibrated automatically.
+
+Numerical Greeks reprice the analytic BSM or the original European/American tree with central absolute bumps. Delta, vega and rho use (V+ - V-)/(2h), gamma uses (V+ - 2V0 + V-)/h^2, and theta is the negative maturity derivative. Vega and rho are per unit volatility/rate; theta is per calendar year. All other inputs are held fixed, including implied volatility when spot is bumped. Reject nonpositive, unrepresentable or boundary-crossing bumps. Tree derivatives may be noisy near exercise boundaries; independently study bump and lattice convergence before relying on them.
+
+Nine focused VM tests cover hand-derived variance, calendar ordering, boundaries, single-cell zero volatility, analytic Greeks for both option sides, tree directional checks and bump validation. Benchmark workloads: interpolated surface query and central BSM differences; actual native timings pending native toolchain.

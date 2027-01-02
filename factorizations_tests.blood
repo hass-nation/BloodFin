@@ -1,0 +1,219 @@
+namespace bloodfin.linalg
+
+priv fn factor_near(a: f64, b: f64, tol: f64) -> bool { (a-b).abs() <= tol }
+priv fn factor_matrix_near(a: Matrix, b: Matrix, tol: f64) -> bool {
+    if a.nrows != b.nrows || a.ncols != b.ncols { return false }
+    for i in 0..a.data.len() {
+        if !factor_near(a.data[i],b.data[i],tol) { return false }
+    }
+    true
+}
+priv fn factor_vector_near(a: [f64], b: [f64], tol: f64) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !factor_near(a[i],b[i],tol) { return false }
+    }
+    true
+}
+
+test "LU pivoting reconstruction and exact solution" {
+    let data: [f64; 4] = [0.0,2.0,1.0,3.0]
+    let b: [f64; 2] = [4.0,7.0]
+    let expected: [f64; 2] = [1.0,2.0]
+    let .Ok(a) = Matrix.from_row_major(2,2,data) else { assert false
+        return }
+    let .Ok(f) = lu_factor(a,1e-12) else { assert false
+        return }
+    let p = f.permutation()
+    assert p[0] == 1
+    assert p[1] == 0
+    let .Ok(lu) = matmul(f.lower(),f.upper()) else { assert false
+        return }
+    for i in 0..2u64 { for j in 0..2u64 { assert factor_near(lu.data[i*2+j],a.data[p[i]*2+j],1e-12) } }
+    let .Ok(x) = f.solve(b) else { assert false
+        return }
+    assert factor_vector_near(x,expected,1e-12)
+    let .Ok(d) = f.slogdet() else { assert false
+        return }
+    assert d.0 == -1
+    assert factor_near(d.1,2.0f64.ln(),1e-12)
+}
+
+test "LU 3 by 3 reconstruction and solve residual" {
+    let data: [f64; 9] = [4.0,2.0,0.0,2.0,5.0,1.0,0.0,1.0,3.0]
+    let b: [f64; 3] = [8.0,15.0,11.0]
+    let expected: [f64; 3] = [1.0,2.0,3.0]
+    let .Ok(a) = Matrix.from_row_major(3,3,data) else { assert false
+        return }
+    let .Ok(f) = lu_factor(a,1e-12) else { assert false
+        return }
+    let .Ok(x) = f.solve(b) else { assert false
+        return }
+    assert factor_vector_near(x,expected,1e-12)
+    let .Ok(ax) = matvec(a,x) else { assert false
+        return }
+    assert factor_vector_near(ax,b,1e-12)
+    let .Ok(d) = f.slogdet() else { assert false
+        return }
+    assert d.0 == 1
+    assert factor_near(d.1,44.0f64.ln(),1e-12)
+}
+
+test "LU singular relative tolerance and invalid determinant dimensions" {
+    let data: [f64; 4] = [1.0,2.0,2.0,4.0]
+    let near: [f64; 4] = [1.0,0.0,0.0,1e-14]
+    let .Ok(a) = Matrix.from_row_major(2,2,data) else { assert false
+        return }
+    let .Ok(b) = Matrix.from_row_major(2,2,near) else { assert false
+        return }
+    assert lu_factor(a,1e-12) is .Err(.Singular)
+    assert lu_factor(b,1e-12) is .Err(.Singular)
+    assert lu_factor(b,0.0) is .Ok(_)
+    assert lu_factor(b,-1.0) is .Err(.InvalidTolerance)
+    let .Ok(c) = Matrix.from_row_major(1,4,data) else { assert false
+        return }
+    assert lu_factor(c,0.0) is .Err(.DimensionMismatch)
+}
+
+test "LU signed log determinant avoids raw product overflow" {
+    let data: [f64; 4] = [-1e200,0.0,0.0,1e200]
+    let .Ok(a) = Matrix.from_row_major(2,2,data) else { assert false
+        return }
+    let .Ok(f) = lu_factor(a,1e-12) else { assert false
+        return }
+    let .Ok(d) = f.slogdet() else { assert false
+        return }
+    assert d.0 == -1
+    assert factor_near(d.1,2.0*1e200f64.ln(),1e-12)
+}
+
+test "LU solve validates right-hand side" {
+    let .Ok(a) = Matrix.identity(2) else { assert false
+        return }
+    let .Ok(f) = lu_factor(a,1e-12) else { assert false
+        return }
+    let bad: [f64; 2] = [1.0,std.f64.NAN]
+    let wrong: [f64; 1] = [1.0]
+    assert f.solve(bad) is .Err(.NonFinite)
+    assert f.solve(wrong) is .Err(.DimensionMismatch)
+}
+
+test "Cholesky SPD reconstruction and solution" {
+    let data: [f64; 9] = [4.0,2.0,0.0,2.0,5.0,1.0,0.0,1.0,3.0]
+    let b: [f64; 3] = [8.0,15.0,11.0]
+    let x0: [f64; 3] = [1.0,2.0,3.0]
+    let .Ok(a) = Matrix.from_row_major(3,3,data) else { assert false
+        return }
+    let .Ok(f) = cholesky(a,1e-12) else { assert false
+        return }
+    let l = f.lower()
+    assert factor_near(l.data[0],2.0,1e-12)
+    assert factor_near(l.data[3],1.0,1e-12)
+    assert factor_near(l.data[4],2.0,1e-12)
+    assert factor_near(l.data[7],0.5,1e-12)
+    assert factor_near(l.data[8],2.75f64.sqrt(),1e-12)
+    let .Ok(ll) = matmul(l,l.transpose()) else { assert false
+        return }
+    assert factor_matrix_near(ll,a,1e-12)
+    let .Ok(x) = f.solve(b) else { assert false
+        return }
+    assert factor_vector_near(x,x0,1e-12)
+}
+
+test "Cholesky rejects nonsymmetric indefinite semidefinite matrices" {
+    let ns: [f64; 4] = [2.0,0.0,1.0,2.0]
+    let ind: [f64; 4] = [1.0,2.0,2.0,1.0]
+    let semi: [f64; 4] = [1.0,1.0,1.0,1.0]
+    let .Ok(a) = Matrix.from_row_major(2,2,ns) else { assert false
+        return }
+    let .Ok(b) = Matrix.from_row_major(2,2,ind) else { assert false
+        return }
+    let .Ok(c) = Matrix.from_row_major(2,2,semi) else { assert false
+        return }
+    assert cholesky(a,1e-12) is .Err(.NotSymmetric)
+    assert cholesky(b,1e-12) is .Err(.NotPositiveDefinite)
+    assert cholesky(c,1e-12) is .Err(.NotPositiveDefinite)
+}
+
+test "Cholesky relative pivot threshold and symmetry error policy" {
+    let diag: [f64; 4] = [1.0,0.0,0.0,1e-16]
+    let near: [f64; 4] = [2.0,0.5,0.5000000000001,2.0]
+    let .Ok(a) = Matrix.from_row_major(2,2,diag) else { assert false
+        return }
+    let .Ok(b) = Matrix.from_row_major(2,2,near) else { assert false
+        return }
+    assert cholesky(a,1e-12) is .Err(.Singular)
+    assert cholesky(a,0.0) is .Ok(_)
+    assert cholesky(b,0.0) is .Err(.NotSymmetric)
+    assert cholesky(b,1e-12) is .Ok(_)
+}
+
+test "thin QR reconstruction orthogonal columns and exact fit" {
+    let data: [f64; 8] = [1.0,0.0,1.0,1.0,1.0,2.0,1.0,3.0]
+    let b: [f64; 4] = [1.0,3.0,5.0,7.0]
+    let x0: [f64; 2] = [1.0,2.0]
+    let .Ok(a) = Matrix.from_row_major(4,2,data) else { assert false
+        return }
+    let .Ok(f) = qr_factor(a,1e-12) else { assert false
+        return }
+    let q = f.q()
+    let r = f.r()
+    let .Ok(qr) = matmul(q,r) else { assert false
+        return }
+    assert factor_matrix_near(qr,a,1e-12)
+    let .Ok(qq) = matmul(q.transpose(),q) else { assert false
+        return }
+    let .Ok(i) = Matrix.identity(2) else { assert false
+        return }
+    assert factor_matrix_near(qq,i,1e-12)
+    let .Ok(x) = f.solve_least_squares(b) else { assert false
+        return }
+    assert factor_vector_near(x,x0,1e-12)
+}
+
+test "QR least squares noisy analytical coefficients and residual orthogonality" {
+    let data: [f64; 8] = [1.0,0.0,1.0,1.0,1.0,2.0,1.0,3.0]
+    let b: [f64; 4] = [1.0,2.0,4.0,5.0]
+    let expected: [f64; 2] = [0.9,1.4]
+    let .Ok(a) = Matrix.from_row_major(4,2,data) else { assert false
+        return }
+    let .Ok(f) = qr_factor(a,1e-12) else { assert false
+        return }
+    let .Ok(x) = f.solve_least_squares(b) else { assert false
+        return }
+    assert factor_vector_near(x,expected,1e-12)
+    let .Ok(y) = matvec(a,x) else { assert false
+        return }
+    for i in 0..4u64 { y[i] -= b[i] }
+    let .Ok(resid) = matvec(a.transpose(),y) else { assert false
+        return }
+    let zero: [f64; 2] = [0.0,0.0]
+    assert factor_vector_near(resid,zero,1e-12)
+}
+
+test "QR reorthogonalisation for nearly dependent columns" {
+    let data: [f64; 6] = [1.0,1.0,1.0,1.000000001,1.0,0.999999999]
+    let .Ok(a) = Matrix.from_row_major(3,2,data) else { assert false
+        return }
+    let .Ok(f) = qr_factor(a,1e-12) else { assert false
+        return }
+    let q = f.q()
+    let .Ok(qq) = matmul(q.transpose(),q) else { assert false
+        return }
+    let .Ok(i) = Matrix.identity(2) else { assert false
+        return }
+    assert factor_matrix_near(qq,i,1e-12)
+    let .Ok(qr) = matmul(q,f.r()) else { assert false
+        return }
+    assert factor_matrix_near(qr,a,1e-12)
+}
+
+test "QR detects rank deficiency and unsupported wide matrices" {
+    let d: [f64; 6] = [1.0,2.0,2.0,4.0,3.0,6.0]
+    let .Ok(a) = Matrix.from_row_major(3,2,d) else { assert false
+        return }
+    let .Ok(b) = Matrix.from_row_major(2,3,d) else { assert false
+        return }
+    assert qr_factor(a,1e-12) is .Err(.RankDeficient)
+    assert qr_factor(b,1e-12) is .Err(.DimensionMismatch)
+}

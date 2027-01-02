@@ -1,0 +1,226 @@
+namespace bloodfin.time
+
+@derive(Copy)
+pub enum DateError { InvalidDate, OutOfRange, InvalidCalendar, InvalidTenor, InvalidSchedule, Unadjustable, NonFinite }
+@derive(Copy)
+pub struct Date { priv y:u64, priv m:u64, priv d:u64 }
+
+pub fn leap_year(y:u64)->bool{y%4==0 && (y%100!=0 || y%400==0)}
+pub fn days_in_month(y:u64,m:u64)->Option<u64>{
+    if y==0 || y>9999 || m==0 || m>12{return .None}
+    .Some(match m{2=>if leap_year(y){29}else{28},4|6|9|11=>30,_=>31})
+}
+pub fn Date.new(y:u64,m:u64,d:u64)->Result<Date,DateError>{
+    let .Some(last)=days_in_month(y,m) else{return .Err(.InvalidDate)}
+    if d==0 || d>last{return .Err(.InvalidDate)}
+    .Ok(Date{y,m,d})
+}
+pub fn Date.year(a:Date)->u64{a.y}
+pub fn Date.month(a:Date)->u64{a.m}
+pub fn Date.day(a:Date)->u64{a.d}
+pub fn Date.is_end_of_month(a:Date)->bool{a.d==(days_in_month(a.y,a.m)??0)}
+priv fn before_year(y:u64)->u64{
+    let n=y-1
+    365*n+n/4-n/100+n/400
+}
+pub fn Date.ordinal(a:Date)->u64{
+    let days=before_year(a.y)
+    for m in 1..a.m{days+=days_in_month(a.y,m)??0}
+    days+a.d-1
+}
+pub fn Date.from_ordinal(day:u64)->Result<Date,DateError>{
+    if day>=before_year(10000){return .Err(.OutOfRange)}
+    let lo:u64=1
+    let hi:u64=10000
+    while hi-lo>1{
+        let mid=lo+(hi-lo)/2
+        if before_year(mid)<=day{lo=mid}else{hi=mid}
+    }
+    let day_in_year=day-before_year(lo)
+    let m:u64=1
+    while m<=12{
+        let .Some(last)=days_in_month(lo,m) else{return .Err(.InvalidDate)}
+        if day_in_year<last{return .Ok(Date{y:lo,m,d:day_in_year+1})}
+        day_in_year-=last
+        m+=1
+    }
+    .Err(.InvalidDate)
+}
+pub fn Date.add_days(a:Date,delta:i64)->Result<Date,DateError>{
+    let v=a.ordinal().to_i64()
+    let max=(before_year(10000)-1).to_i64()
+    if delta < -v || delta>max-v{return .Err(.OutOfRange)}
+    Date.from_ordinal((v+delta).to_u64())
+}
+
+// Fixed anchor month arithmetic; clamp missing day, or preserve end-of-month.
+pub fn Date.add_months(a:Date,delta:i64,preserve_eom:bool)->Result<Date,DateError>{
+    let idx=((a.y-1)*12+a.m-1).to_i64()
+    let max:i64=9999*12-1
+    if delta < -idx || delta>max-idx{return .Err(.OutOfRange)}
+    let i=(idx+delta).to_u64()
+    let y=i/12+1
+    let m=i%12+1
+    let .Some(last)=days_in_month(y,m) else{return .Err(.InvalidDate)}
+    let day=if preserve_eom && a.is_end_of_month(){last}else{if a.d<last{a.d}else{last}}
+    .Ok(Date{y,m,d:day})
+}
+pub fn Date.weekday(a:Date)->u64{a.ordinal()%7} // Monday=0, Sunday=6.
+pub fn days_between(a:Date,b:Date)->i64{b.ordinal().to_i64()-a.ordinal().to_i64()}
+
+pub struct Calendar{priv holidays:Vec<u64>}
+@derive(Copy)
+pub enum BusinessConvention{Unadjusted,Following,ModifiedFollowing,Preceding,ModifiedPreceding}
+
+pub fn Calendar.weekends_only()->Calendar{Calendar{holidays:Vec.new<u64>()}}
+// Explicit ascending, distinct user-provided holiday dates; no implied exchange coverage.
+pub fn Calendar.new(holidays:[Date])->Result<Calendar,DateError>{
+    let days=Vec.with_capacity<u64>(holidays.len())
+    let prior:u64=0
+    for i in 0..holidays.len(){
+        let v=holidays[i].ordinal()
+        if i>0 && v<=prior{return .Err(.InvalidCalendar)}
+        prior=v
+        days.push(v)
+    }
+    .Ok(Calendar{holidays:days})
+}
+pub fn Calendar.is_business_day(c:Calendar,a:Date)->bool{
+    if a.weekday()>=5{return false}
+    let ord=a.ordinal()
+    let lo:u64=0
+    let hi=c.holidays.len()
+    while lo<hi{
+        let mid=lo+(hi-lo)/2
+        if c.holidays[mid]<ord{lo=mid+1}else{hi=mid}
+    }
+    lo==c.holidays.len() || c.holidays[lo]!=ord
+}
+priv fn search_business(c:Calendar,a:Date,step:i64)->Result<Date,DateError>{
+    let cur=a
+    while !c.is_business_day(cur){
+        match cur.add_days(step){.Ok(d)=>cur=d,.Err(_)=>return .Err(.Unadjustable)}
+    }
+    .Ok(cur)
+}
+pub fn Calendar.adjust(c:Calendar,a:Date,convention:BusinessConvention)->Result<Date,DateError>{
+    if convention is .Unadjusted || c.is_business_day(a){return .Ok(a)}
+    let forward=convention is .Following | .ModifiedFollowing
+    let step:i64=if forward{1}else{-1}
+    let modified=convention is .ModifiedFollowing | .ModifiedPreceding
+    match search_business(c,a,step){
+        .Err(e)=>if modified{search_business(c,a,-step)}else{.Err(e)},
+        .Ok(d)=>{
+            if modified && (d.month()!=a.month() || d.year()!=a.year()){search_business(c,a,-step)}else{.Ok(d)}
+        },
+    }
+}
+
+@derive(Copy)
+pub enum DayCount{Act360,Act365Fixed,ActActISDA,ThirtyE360,ThirtyUS360}
+priv fn last_feb(d:Date)->bool{d.m==2 && d.is_end_of_month()}
+priv fn thirty_count(a:Date,b:Date,us:bool)->f64{
+    let d1=a.d
+    let d2=b.d
+    if us{
+        if last_feb(a){d1=30}
+        if last_feb(a) && last_feb(b){d2=30}
+        if d1==31{d1=30}
+        if d2==31 && d1>=30{d2=30}
+    }else{
+        if d1>30{d1=30}
+        if d2>30{d2=30}
+    }
+    let count=360*(b.y.to_i64()-a.y.to_i64())+30*(b.m.to_i64()-a.m.to_i64())+(d2.to_i64()-d1.to_i64())
+    count.to_f64()/360.0
+}
+priv fn year_days(y:u64)->f64{if leap_year(y){366.0}else{365.0}}
+
+pub fn year_fraction(a0:Date,b0:Date,dc:DayCount)->f64{
+    let sign=if a0.ordinal()<=b0.ordinal(){1.0}else{-1.0}
+    let a=if sign>0.0{a0}else{b0}
+    let b=if sign>0.0{b0}else{a0}
+    let actual=days_between(a,b).to_f64()
+    let value=match dc{
+        .Act360=>actual/360.0,
+        .Act365Fixed=>actual/365.0,
+        .ThirtyE360=>thirty_count(a,b,false),
+        .ThirtyUS360=>thirty_count(a,b,true),
+        .ActActISDA=>{
+            if a.y==b.y{actual/year_days(a.y)}
+            else{
+                let first=(before_year(a.y+1)-a.ordinal()).to_f64()/year_days(a.y)
+                let last=(b.ordinal()-before_year(b.y)).to_f64()/year_days(b.y)
+                first+(b.y-a.y-1).to_f64()+last
+            }
+        },
+    }
+    sign*value
+}
+
+@derive(Copy)
+pub enum StubPolicy{NoStub,ShortBack,ShortFront}
+@derive(Copy)
+pub struct ScheduleConfig{
+    pub tenor_months:u64,
+    pub preserve_eom:bool,
+    pub stub:StubPolicy,
+    pub adjustment:BusinessConvention,
+    pub day_count:DayCount,
+}
+@derive(Copy)
+pub struct CouponPeriod{
+    pub start:Date,pub end:Date,pub payment:Date,pub accrual:f64,
+}
+priv fn append_period(mut out:Vec<CouponPeriod>,start:Date,end:Date,c:Calendar,cfg:ScheduleConfig)->Result<u64,DateError>{
+    if start.ordinal()>=end.ordinal(){return .Err(.InvalidSchedule)}
+    let accrual=year_fraction(start,end,cfg.day_count)
+    if !accrual.is_finite() || accrual<0.0{return .Err(.InvalidSchedule)}
+    match c.adjust(end,cfg.adjustment){
+        .Err(e)=>.Err(e),
+        .Ok(payment)=>{out.push(CouponPeriod{start,end,payment,accrual})
+            .Ok(out.len())},
+    }
+}
+// Anchor every regular boundary to the original start or maturity to avoid
+// February clamp drift. Short-front schedules generated in reverse and reordered.
+pub fn coupon_schedule(start:Date,end:Date,c:Calendar,cfg:ScheduleConfig)->Result<Vec<CouponPeriod>,DateError>{
+    if start.ordinal()>=end.ordinal(){return .Err(.InvalidSchedule)}
+    if cfg.tenor_months==0 || cfg.tenor_months>1200{return .Err(.InvalidTenor)}
+    let backwards=cfg.stub is .ShortFront
+    let anchor=if backwards{end}else{start}
+    let current=anchor
+    let rows=Vec.new<CouponPeriod>()
+    let done=false
+    for i in 1..=12000u64{
+        let months=(i*cfg.tenor_months).to_i64()
+        let shift=if backwards{-months}else{months}
+        // An anchor step outside the supported calendar can only be beyond
+        // the other boundary in the direction of traversal.
+        let maybe=anchor.add_months(shift,cfg.preserve_eom)
+        let target=if backwards{start}else{end}
+        let next=target
+        if maybe is .Ok(d){
+            if backwards{
+                if d.ordinal()>target.ordinal(){next=d}
+            }else{if d.ordinal()<target.ordinal(){next=d}}
+        }
+        if next.ordinal()==target.ordinal() && cfg.stub is .NoStub{
+            match maybe{.Ok(d)=>{if d.ordinal()!=target.ordinal(){return .Err(.InvalidSchedule)}},.Err(_)=>return .Err(.InvalidSchedule)}
+        }
+        let result=if backwards{append_period(mut rows,next,current,c,cfg)}else{append_period(mut rows,current,next,c,cfg)}
+        if result is .Err(e){return .Err(e)}
+        current=next
+        if current.ordinal()==target.ordinal(){done=true
+            break}
+    }
+    if !done{return .Err(.InvalidSchedule)}
+    let out=Vec.with_capacity<CouponPeriod>(rows.len())
+    for i in 0..rows.len(){
+        let j=if backwards{rows.len()-1-i}else{i}
+        let row=rows[j]
+        if i>0 && row.payment.ordinal()<=out[i-1].payment.ordinal(){return .Err(.InvalidSchedule)}
+        out.push(row)
+    }
+    .Ok(out)
+}

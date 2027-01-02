@@ -1,0 +1,138 @@
+namespace bloodfin.risk
+
+@derive(Copy)
+pub enum RiskError{Empty,InvalidConfidence,InvalidWeight,InvalidEquity,NonFinite,InvalidLength}
+@derive(Copy)
+pub struct HistoricalRisk{pub confidence:f64,pub var:f64,pub expected_shortfall:f64,pub observations:u64,pub tail_weight:f64}
+@derive(Copy)
+priv struct WeightedLoss{pub loss:f64,pub weight:f64}
+
+priv fn sift(mut a:Vec<WeightedLoss>,start:u64,end:u64){
+    let root=start
+    while root<end/2{
+        let child=2*root+1
+        if child+1<end && a[child+1].loss>a[child].loss{child+=1}
+        if a[root].loss>=a[child].loss{return}
+        let tmp=a[root]
+        a[root]=a[child]
+        a[child]=tmp
+        root=child
+    }
+}
+priv fn ordered(mut a:Vec<WeightedLoss>){
+    let n=a.len()
+    let i=n/2
+    while i>0{i-=1
+        sift(mut a,i,n)}
+    let end=n
+    while end>1{
+        end-=1
+        let tmp=a[0]
+        a[0]=a[end]
+        a[end]=tmp
+        sift(mut a,0,end)
+    }
+}
+// Empirical CDF inverse: first loss with cumulative mass >= confidence.
+// ES is the mean of the worst (1-confidence) probability mass, with a fractional
+// boundary observation if necessary. Losses may be negative (net gains).
+pub fn weighted_historical(losses:[f64],weights:[f64],confidence:f64)->Result<HistoricalRisk,RiskError>{
+    if !confidence.is_finite() || confidence<=0.0 || confidence>=1.0{return .Err(.InvalidConfidence)}
+    if losses.len()==0{return .Err(.Empty)}
+    if losses.len()!=weights.len() || losses.len()>10000000{return .Err(.InvalidLength)}
+    let max_weight:f64=0.0
+    for i in 0..losses.len(){
+        if !losses[i].is_finite(){return .Err(.NonFinite)}
+        let w=weights[i]
+        if !w.is_finite() || w<0.0{return .Err(.InvalidWeight)}
+        max_weight=max_weight.max(w)
+    }
+    if max_weight<=0.0{return .Err(.InvalidWeight)}
+    let a=Vec.new<WeightedLoss>()
+    let total=bloodfin.numerics.Sum.new()
+    for i in 0..losses.len(){
+        if weights[i]==0.0{continue}
+        let w=weights[i]/max_weight
+        if w<=0.0 || !total.add(w){return .Err(.NonFinite)}
+        a.push(WeightedLoss{loss:losses[i],weight:w})
+    }
+    let .Ok(mass)=total.value()else{return .Err(.NonFinite)}
+    if mass<=0.0{return .Err(.InvalidWeight)}
+    ordered(mut a)
+    let threshold=confidence*mass
+    let cum=bloodfin.numerics.Sum.new()
+    let v=a[a.len()-1].loss
+    for item in a{
+        if !cum.add(item.weight){return .Err(.NonFinite)}
+        let .Ok(c)=cum.value()else{return .Err(.NonFinite)}
+        if c>=threshold{v=item.loss
+            break}
+    }
+    let tail=(1.0-confidence)*mass
+    let remain=tail
+    let es=bloodfin.numerics.Sum.new()
+    let j=a.len()
+    while j>0 && remain>0.0{
+        j-=1
+        let item=a[j]
+        let take=remain.min(item.weight)
+        if !es.add(item.loss*(take/tail)){return .Err(.NonFinite)}
+        remain-=take
+    }
+    let .Ok(e)=es.value()else{return .Err(.NonFinite)}
+    if !e.is_finite() || remain>tail*1e-12{return .Err(.NonFinite)}
+    .Ok(HistoricalRisk{confidence,var:v,expected_shortfall:e,observations:a.len(),tail_weight:1.0-confidence})
+}
+pub fn historical(losses:[f64],confidence:f64)->Result<HistoricalRisk,RiskError>{
+    if losses.len()>10000000{return .Err(.InvalidLength)}
+    let w=Vec.filled<f64>(losses.len(),1.0)
+    weighted_historical(losses,w,confidence)
+}
+// Loss=-return: do not truncate negative VaR or expected shortfall to zero.
+pub fn from_returns(returns:[f64],confidence:f64)->Result<HistoricalRisk,RiskError>{
+    if returns.len()>10000000{return .Err(.InvalidLength)}
+    let losses=Vec.new<f64>()
+    for r in returns{losses.push(-r)}
+    historical(losses,confidence)
+}
+
+@derive(Copy)
+pub struct DrawdownReport{
+    pub max_drawdown:f64,pub peak_index:u64,pub trough_index:u64,
+    pub recovery_index:Option<u64>,pub longest_underwater:u64,pub current_drawdown:f64,
+}
+pub fn drawdown(equity:[f64])->Result<DrawdownReport,RiskError>{
+    if equity.len()==0{return .Err(.Empty)}
+    let peak=equity[0]
+    if !peak.is_finite() || peak<=0.0{return .Err(.InvalidEquity)}
+    let peak_index:u64=0
+    let max_dd=0.0
+    let best_peak:u64=0
+    let best_trough:u64=0
+    let recovery:Option<u64>=.Some(0)
+    let longest:u64=0
+    let current:f64=0.0
+    for i in 1..equity.len(){
+        let x=equity[i]
+        if !x.is_finite() || x<=0.0{return .Err(.InvalidEquity)}
+        if recovery is .None && x>=equity[best_peak]{recovery=.Some(i)}
+        if x>=peak{
+            peak=x
+            peak_index=i
+            current=0.0
+        }else{
+            current=(peak-x)/peak
+            if i-peak_index>longest{longest=i-peak_index}
+            if current>max_dd{
+                max_dd=current
+                best_peak=peak_index
+                best_trough=i
+                recovery=.None
+            }
+        }
+    }
+    .Ok(DrawdownReport{max_drawdown:max_dd,peak_index:best_peak,trough_index:best_trough,recovery_index:recovery,longest_underwater:longest,current_drawdown:current})
+}
+
+
+

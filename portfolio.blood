@@ -1,0 +1,133 @@
+namespace bloodfin.portfolio
+
+@derive(Copy)
+pub enum PortfolioError{InvalidShape,InvalidConfig,Infeasible,InvalidCovariance,NonFinite}
+@derive(Copy)
+pub enum SolveStatus{Converged,IterationLimit}
+@derive(Copy)
+pub struct Config{pub risk_aversion:f64,pub tolerance:f64,pub max_iterations:u64}
+pub struct Solution{
+    pub weights:Vec<f64>,pub expected_return:f64,pub variance:f64,pub objective:f64,
+    pub stationarity:f64,pub iterations:u64,pub status:SolveStatus,
+}
+
+priv fn sum(xs:[f64])->Option<f64>{
+    let s=bloodfin.numerics.Sum.new()
+    for x in xs{if !s.add(x){return .None}}
+    match s.value(){.Ok(v)=>.Some(v),.Err(_)=>.None}
+}
+priv fn bounds(lo:[f64],hi:[f64])->bool{
+    if lo.len()==0 || lo.len()!=hi.len(){return false}
+    for i in 0..lo.len(){
+        if !lo[i].is_finite() || !hi[i].is_finite() || lo[i]<0.0 || hi[i]>1.0 || lo[i]>hi[i]{return false}
+    }
+    let .Some(l)=sum(lo)else{return false}
+    let .Some(h)=sum(hi)else{return false}
+    l<=1.0 && h>=1.0
+}
+// Euclidean projection onto long-only box-constrained unit budget.
+// KKT form w_i=clamp(z_i-lambda,lo_i,hi_i), monotone in lambda.
+pub fn project(z:[f64],lo:[f64],hi:[f64])->Result<Vec<f64>,PortfolioError>{
+    if z.len()!=lo.len() || z.len()!=hi.len(){return .Err(.InvalidShape)}
+    if !bounds(lo,hi){return .Err(.Infeasible)}
+    let left=0.0
+    let right=0.0
+    for i in 0..z.len(){
+        if !z[i].is_finite(){return .Err(.NonFinite)}
+        let a=z[i]-hi[i]
+        let b=z[i]-lo[i]
+        if !a.is_finite() || !b.is_finite(){return .Err(.NonFinite)}
+        if i==0 || a<left{left=a}
+        if i==0 || b>right{right=b}
+    }
+    let w=Vec.filled<f64>(z.len(),0.0)
+    for iter in 0..120{
+        let mid=left*0.5+right*0.5
+        let s=bloodfin.numerics.Sum.new()
+        for i in 0..z.len(){
+            w[i]=(z[i]-mid).max(lo[i]).min(hi[i])
+            if !s.add(w[i]){return .Err(.NonFinite)}
+        }
+        let .Ok(total)=s.value()else{return .Err(.NonFinite)}
+        if (total-1.0).abs()<1e-13{return .Ok(w)}
+        if total>1.0{left=mid}else{right=mid}
+    }
+    // Strictly refuse unresolved budget, rather than normalise and break bounds.
+    let .Some(total)=sum(w)else{return .Err(.NonFinite)}
+    if (total-1.0).abs()>1e-11{return .Err(.NonFinite)}
+    .Ok(w)
+}
+priv fn metrics(cov:bloodfin.linalg.Matrix,mu:[f64],w:[f64],risk:f64)->Option<(f64,f64,f64)>{
+    let .Ok(cw)=bloodfin.linalg.matvec(cov,w)else{return .None}
+    let .Ok(var)=bloodfin.linalg.dot(w,cw)else{return .None}
+    let .Ok(ret)=bloodfin.linalg.dot(w,mu)else{return .None}
+    let obj=0.5*risk*var-ret
+    if var<0.0 || !obj.is_finite(){return .None}
+    .Some((ret,var,obj))
+}
+// Minimise 1/2 * risk_aversion * w' C w - expected_return'w.
+// SPD covariance and finite long-only box constraints. Lipschitz step based
+// on the maximum absolute row sum; no black-box optimisation dependency.
+pub fn optimize(cov:bloodfin.linalg.Matrix,mu:[f64],lo:[f64],hi:[f64],cfg:Config)->Result<Solution,PortfolioError>{
+    let n=mu.len()
+    if n==0 || cov.rows()!=n || cov.cols()!=n || lo.len()!=n || hi.len()!=n{return .Err(.InvalidShape)}
+    if !cfg.risk_aversion.is_finite() || cfg.risk_aversion<=0.0 || !cfg.tolerance.is_finite() || cfg.tolerance<=0.0 ||
+        cfg.max_iterations==0 || cfg.max_iterations>100000{return .Err(.InvalidConfig)}
+    if !bounds(lo,hi){return .Err(.Infeasible)}
+    for v in mu{if !v.is_finite(){return .Err(.NonFinite)}}
+    // Covariance scale sets the Cholesky tolerance rather than imposing a
+    // fixed absolute floor on small financial covariance values.
+    let rowmax=0.0f64
+    for i in 0..n{
+        let s=bloodfin.numerics.Sum.new()
+        for j in 0..n{
+            let .Ok(v)=cov.get(i,j)else{return .Err(.InvalidShape)}
+            if !s.add(v.abs()){return .Err(.NonFinite)}
+        }
+        let .Ok(v)=s.value()else{return .Err(.NonFinite)}
+        rowmax=rowmax.max(v)
+    }
+    if rowmax<=0.0 || !rowmax.is_finite(){return .Err(.InvalidCovariance)}
+    let .Ok(scaled)=cov.scale(1.0/rowmax)else{return .Err(.InvalidCovariance)}
+    if bloodfin.linalg.cholesky(scaled,1e-12) is .Err(_){return .Err(.InvalidCovariance)}
+    let lipschitz=cfg.risk_aversion*rowmax
+    if lipschitz<=0.0 || !lipschitz.is_finite(){return .Err(.NonFinite)}
+    let init=Vec.filled<f64>(n,1.0/n.to_f64())
+    let w=match project(init,lo,hi){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+    let residual=0.0f64
+    let iterations:u64=0
+    let status=SolveStatus.IterationLimit
+    for i in 0..cfg.max_iterations{
+        let .Ok(cw)=bloodfin.linalg.matvec(cov,w)else{return .Err(.NonFinite)}
+        let z=Vec.new<f64>()
+        for j in 0..n{
+            let g=cfg.risk_aversion*cw[j]-mu[j]
+            let val=w[j]-g/lipschitz
+            if !val.is_finite(){return .Err(.NonFinite)}
+            z.push(val)
+        }
+        let next=match project(z,lo,hi){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+        residual=0.0
+        for j in 0..n{residual=residual.max((next[j]-w[j]).abs()*lipschitz)}
+        if !residual.is_finite(){return .Err(.NonFinite)}
+        iterations=i+1
+        // Report stationarity of returned iterate w (mapping from w to next).
+        if residual<=cfg.tolerance{status=.Converged
+            break}
+        if iterations<cfg.max_iterations{w=next}
+    }
+    let .Some((ret,var,obj))=metrics(cov,mu,w,cfg.risk_aversion)else{return .Err(.NonFinite)}
+    .Ok(Solution{weights:w,expected_return:ret,variance:var,objective:obj,stationarity:residual,iterations,status})
+}
+// Risk-aversion sweep gives the supported mean-variance efficient points.
+// Every solve carries its own convergence status; callers must inspect it.
+pub fn efficient_frontier(cov:bloodfin.linalg.Matrix,mu:[f64],lo:[f64],hi:[f64],aversions:[f64],tol:f64,max_iterations:u64)->Result<Vec<Solution>,PortfolioError>{
+    if aversions.len()==0 || aversions.len()>1000{return .Err(.InvalidConfig)}
+    let results=Vec.new<Solution>()
+    for a in aversions{
+        let s=match optimize(cov,mu,lo,hi,Config{risk_aversion:a,tolerance:tol,max_iterations}){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+        results.push(s)
+    }
+    .Ok(results)
+}
+

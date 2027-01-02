@@ -46,4 +46,3 @@ pub fn annualized_volatility(returns: [f64], periods_per_year: f64) -> Option<f6
     if !result.is_finite() { return .None }
     .Some(result)
 }
-

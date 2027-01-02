@@ -1,0 +1,131 @@
+namespace bloodfin.instruments
+
+priv fn near_instr(a:f64,b:f64,tol:f64)->bool{(a-b).abs()<=tol}
+
+test "dual curve swap independently derived par rate and payer signs"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(d2)=bloodfin.time.Date.new(2026,1,1)else{assert false
+        return}
+    let .Ok(dc)=bloodfin.curves.Curve.new(a,.ThirtyE360,[d1,d2],[0.95f64,0.90])else{assert false
+        return}
+    let .Ok(pc)=bloodfin.curves.Curve.new(a,.ThirtyE360,[d1,d2],[0.96f64,0.92])else{assert false
+        return}
+    let periods=[bloodfin.time.CouponPeriod{start:a,end:d1,payment:d1,accrual:1.0},bloodfin.time.CouponPeriod{start:d1,end:d2,payment:d2,accrual:1.0}]
+    let floating=0.95*(1.0/0.96-1.0)+0.90*(0.96/0.92-1.0)
+    let par=floating/1.85
+    let terms=SwapTerms{notional:1000000.0,fixed_rate:par,spread:0.0,direction:.PayFixed}
+    let .Ok(r)=interest_rate_swap(dc,pc,periods,periods,terms,.Reject)else{assert false
+        return}
+    assert near_instr(r.annuity,1.85,1e-12)
+    assert near_instr(r.par_rate,par,1e-12)
+    assert r.pv.abs()<1e-8
+    assert near_instr(r.fixed_dv01,-185.0,1e-10)
+    let .Ok(p)=interest_rate_swap(dc,pc,periods,periods,SwapTerms{fixed_rate:par+0.01,..terms},.Reject)else{assert false
+        return}
+    let .Ok(q)=interest_rate_swap(dc,pc,periods,periods,SwapTerms{fixed_rate:par+0.01,direction:.ReceiveFixed,..terms},.Reject)else{assert false
+        return}
+    assert near_instr(p.pv,-18500.0,1e-8)
+    assert near_instr(p.pv,-q.pv,1e-8)
+}
+test "single curve telescoping and different payment frequencies"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(d2)=bloodfin.time.Date.new(2026,1,1)else{assert false
+        return}
+    let .Ok(dc)=bloodfin.curves.Curve.new(a,.ThirtyE360,[d1,d2],[0.95f64,0.90])else{assert false
+        return}
+    let fixed=[bloodfin.time.CouponPeriod{start:a,end:d2,payment:d2,accrual:2.0}]
+    let float=[bloodfin.time.CouponPeriod{start:a,end:d1,payment:d1,accrual:1.0},bloodfin.time.CouponPeriod{start:d1,end:d2,payment:d2,accrual:1.0}]
+    let .Ok(r)=interest_rate_swap(dc,dc,fixed,float,SwapTerms{notional:100.0,fixed_rate:0.05,spread:0.01,direction:.PayFixed},.Reject)else{assert false
+        return}
+    assert near_instr(r.floating_pv,11.85,1e-10)
+    assert near_instr(r.fixed_pv,9.0,1e-10)
+    assert near_instr(r.pv,2.85,1e-10)
+}
+test "invalid swap schedule and curve domain"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(d2)=bloodfin.time.Date.new(2026,1,1)else{assert false
+        return}
+    let .Ok(dc)=bloodfin.curves.Curve.new(a,.ThirtyE360,[d1],[0.95f64])else{assert false
+        return}
+    let terms=SwapTerms{notional:100.0,fixed_rate:0.05,spread:0.0,direction:.PayFixed}
+    let good=[bloodfin.time.CouponPeriod{start:a,end:d1,payment:d1,accrual:1.0}]
+    let outside=[bloodfin.time.CouponPeriod{start:a,end:d2,payment:d2,accrual:2.0}]
+    let bad=[bloodfin.time.CouponPeriod{start:d1,end:a,payment:d1,accrual:1.0}]
+    assert interest_rate_swap(dc,dc,good,bad,terms,.Reject) is .Err(.InvalidSchedule)
+    assert interest_rate_swap(dc,dc,outside,outside,terms,.Reject) is .Err(.CurveFailure)
+    assert interest_rate_swap(dc,dc,good,good,SwapTerms{notional:0.0,..terms},.Reject) is .Err(.InvalidInput)
+}
+test "forward cost of carry, parity and par delivery"{
+    let .Ok(r)=asset_forward(100.0,0.95,0.98,101.0,10.0,.Long)else{assert false
+        return}
+    assert near_instr(r.prepaid,98.0,1e-14)
+    assert near_instr(r.fair_delivery,98.0/0.95,1e-12)
+    assert near_instr(r.pv,20.5,1e-12)
+    let .Ok(s)=asset_forward(100.0,0.95,0.98,101.0,10.0,.Short)else{assert false
+        return}
+    assert near_instr(s.pv,-r.pv,1e-12)
+    let .Ok(z)=asset_forward(100.0,0.95,0.98,r.fair_delivery,1.0,.Long)else{assert false
+        return}
+    assert z.pv.abs()<1e-12
+}
+test "forward supports negative funding rate and rejects invalid inputs"{
+    let .Ok(r)=asset_forward(100.0,1.03,1.0,100.0,1.0,.Long)else{assert false
+        return}
+    assert r.fair_delivery<100.0 && r.pv<0.0
+    assert asset_forward(100.0,0.0,1.0,100.0,1.0,.Long) is .Err(.InvalidInput)
+    assert asset_forward(100.0,1.0,1.0,100.0,-1.0,.Long) is .Err(.InvalidInput)
+}
+test "FRA hand calculated repayment and discounted end payoff"{
+    let .Ok(r)=fra(100000.0,0.03,0.5,0.98,0.96,0.95,.Long)else{assert false
+        return}
+    let ref_rate=(0.98/0.96-1.0)/0.5
+    let payoff=100000.0*0.5*(ref_rate-0.03)
+    assert near_instr(r.forward_rate,ref_rate,1e-12)
+    assert near_instr(r.end_pv,payoff*0.95,1e-8)
+    assert near_instr(r.fixing_cash,payoff/(1.0+ref_rate*0.5),1e-8)
+    let .Ok(q)=fra(100000.0,0.03,0.5,0.98,0.96,0.95,.Short)else{assert false
+        return}
+    assert near_instr(q.end_pv,-r.end_pv,1e-12)
+}
+test "negative forward rates and invalid FRA"{
+    let .Ok(r)=fra(1000.0,-0.01,1.0,1.0,1.02,1.02,.Long)else{assert false
+        return}
+    assert r.forward_rate<0.0 && r.end_pv<0.0
+    assert fra(1.0,0.0,0.0,1.0,1.0,1.0,.Long) is .Err(.InvalidInput)
+}
+test "futures variation margin telescopes with negative quotes"{
+    let .Ok(r)=futures_margin(10.0,[12.0f64,-3.0,4.0],25.0,2,.Long)else{assert false
+        return}
+    assert near_instr(r.variation,350.0,1e-12)
+    assert near_instr(r.cumulative,-300.0,1e-12)
+    assert r.final_settlement==4.0
+    let .Ok(s)=futures_margin(10.0,[12.0f64,-3.0,4.0],25.0,2,.Short)else{assert false
+        return}
+    assert near_instr(s.cumulative,300.0,1e-12)
+}
+test "futures margin rejects zero contracts and nonpositive multiplier"{
+    assert futures_margin(1.0,[2.0f64],1.0,0,.Long) is .Err(.InvalidInput)
+    assert futures_margin(1.0,[2.0f64],0.0,1,.Long) is .Err(.InvalidInput)
+}
+test "curve-based forward matches supplied discount factors"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(f)=bloodfin.curves.Curve.new(a,.ThirtyE360,[d],[0.95f64])else{assert false
+        return}
+    let .Ok(q)=bloodfin.curves.Curve.new(a,.ThirtyE360,[d],[0.98f64])else{assert false
+        return}
+    let .Ok(r)=asset_forward_curves(100.0,f,q,d,101.0,10.0,.Long,.Reject)else{assert false
+        return}
+    assert near_instr(r.pv,20.5,1e-10)
+}

@@ -1,0 +1,195 @@
+namespace bloodfin.linalg
+
+priv fn scalar_is(r: Result<f64, LinearError>, expected: f64, tol: f64) -> bool {
+    match r { .Ok(v) => (v - expected).abs() <= tol, .Err(_) => false }
+}
+priv fn matrix_is(m: Matrix, rows: u64, cols: u64, expected: [f64], tol: f64) -> bool {
+    if m.rows() != rows || m.cols() != cols || expected.len() != rows * cols { return false }
+    for i in 0..rows {
+        for j in 0..cols {
+            if !scalar_is(m.get(i,j), expected[i*cols+j], tol) { return false }
+        }
+    }
+    true
+}
+
+test "matrix validates nonzero shape size finite values and flattened length" {
+    let good: [f64; 2] = [1.0, 2.0]
+    let bad: [f64; 2] = [0.0, std.f64.NAN]
+    assert Matrix.zeros(0, 2) is .Err(.InvalidShape)
+    assert Matrix.zeros(2000000, 3) is .Err(.SizeLimit)
+    assert Matrix.zeros(18446744073709551615u64, 2) is .Err(.SizeLimit)
+    assert Matrix.from_row_major(2, 2, good) is .Err(.DimensionMismatch)
+    assert Matrix.from_row_major(1, 2, bad) is .Err(.NonFinite)
+}
+
+test "row-major indexing and transactional matrix assignment" {
+    let xs: [f64; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let .Ok(m) = Matrix.from_row_major(2, 3, xs) else { assert false
+        return }
+    assert scalar_is(m.get(1,2), 6.0, 0.0)
+    assert m.get(2,0) is .Err(.Bounds)
+    assert m.get(0,3) is .Err(.Bounds)
+    assert scalar_is(m.set(1,0,9.0), 9.0, 0.0)
+    assert m.set(1,0,std.f64.INFINITY) is .Err(.NonFinite)
+    assert m.set(2,0,20.0) is .Err(.Bounds)
+    assert scalar_is(m.get(1,0), 9.0, 0.0)
+    let copy = m.to_row_major()
+    copy[3] = 100.0
+    assert scalar_is(m.get(1,0), 9.0, 0.0)
+}
+
+test "rectangular transpose roundtrip" {
+    let x: [f64; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let y: [f64; 6] = [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+    let .Ok(a) = Matrix.from_row_major(2, 3, x) else { assert false
+        return }
+    let b = a.transpose()
+    assert matrix_is(b, 3, 2, y, 0.0)
+    assert matrix_is(b.transpose(), 2, 3, x, 0.0)
+}
+
+test "matrix multiplication rectangular analytical fixture" {
+    let x: [f64; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let y: [f64; 6] = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    let z: [f64; 4] = [58.0, 64.0, 139.0, 154.0]
+    let .Ok(a) = Matrix.from_row_major(2, 3, x) else { assert false
+        return }
+    let .Ok(b) = Matrix.from_row_major(3, 2, y) else { assert false
+        return }
+    let .Ok(c) = matmul(a,b) else { assert false
+        return }
+    assert matrix_is(c, 2, 2, z, 0.0)
+    assert matmul(a,a) is .Err(.DimensionMismatch)
+}
+
+test "matrix multiplication identity on both sides" {
+    let x: [f64; 6] = [-1.0, 2.0, -3.0, 4.0, 0.0, 6.0]
+    let .Ok(a) = Matrix.from_row_major(2, 3, x) else { assert false
+        return }
+    let .Ok(i2) = Matrix.identity(2) else { assert false
+        return }
+    let .Ok(i3) = Matrix.identity(3) else { assert false
+        return }
+    let .Ok(l) = matmul(i2,a) else { assert false
+        return }
+    let .Ok(r) = matmul(a,i3) else { assert false
+        return }
+    assert matrix_is(l, 2, 3, x, 0.0)
+    assert matrix_is(r, 2, 3, x, 0.0)
+}
+
+test "matrix multiply cancellation is compensated" {
+    let x: [f64; 3] = [1e16, 1.0, -1e16]
+    let y: [f64; 3] = [1.0, 1.0, 1.0]
+    let .Ok(a) = Matrix.from_row_major(1, 3, x) else { assert false
+        return }
+    let .Ok(b) = Matrix.from_row_major(3, 1, y) else { assert false
+        return }
+    let .Ok(c) = matmul(a,b) else { assert false
+        return }
+    assert scalar_is(c.get(0,0), 1.0, 0.0)
+    assert scalar_is(dot(x,y), 1.0, 0.0)
+}
+
+test "matrix-vector and outer product fixtures" {
+    let a: [f64; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let x: [f64; 3] = [2.0, -1.0, 1.0]
+    let y: [f64; 2] = [3.0, 4.0]
+    let expected: [f64; 6] = [6.0, -3.0, 3.0, 8.0, -4.0, 4.0]
+    let .Ok(m) = Matrix.from_row_major(2, 3, a) else { assert false
+        return }
+    let .Ok(r) = matvec(m,x) else { assert false
+        return }
+    assert r.len() == 2
+    assert r[0] == 3.0
+    assert r[1] == 9.0
+    assert matvec(m,y) is .Err(.DimensionMismatch)
+    let .Ok(o) = outer(y,x) else { assert false
+        return }
+    assert matrix_is(o, 2, 3, expected, 0.0)
+}
+
+test "elementwise sum subtract hadamard and scaling" {
+    let x: [f64; 4] = [1.0, 2.0, 3.0, 4.0]
+    let y: [f64; 4] = [4.0, 3.0, 2.0, 1.0]
+    let sum: [f64; 4] = [5.0, 5.0, 5.0, 5.0]
+    let had: [f64; 4] = [4.0, 6.0, 6.0, 4.0]
+    let neg: [f64; 4] = [-1.0, -2.0, -3.0, -4.0]
+    let .Ok(a) = Matrix.from_row_major(2, 2, x) else { assert false
+        return }
+    let .Ok(b) = Matrix.from_row_major(2, 2, y) else { assert false
+        return }
+    let .Ok(c) = elementwise(a,b,.Add) else { assert false
+        return }
+    assert matrix_is(c, 2, 2, sum, 0.0)
+    let .Ok(d) = elementwise(c,b,.Subtract) else { assert false
+        return }
+    assert matrix_is(d, 2, 2, x, 0.0)
+    let .Ok(h) = elementwise(a,b,.Multiply) else { assert false
+        return }
+    assert matrix_is(h, 2, 2, had, 0.0)
+    let .Ok(s) = a.scale(-1.0) else { assert false
+        return }
+    assert matrix_is(s, 2, 2, neg, 0.0)
+}
+
+test "scaled Euclidean norm handles very large and tiny magnitudes" {
+    let x: [f64; 2] = [3.0, 4.0]
+    let big: [f64; 2] = [3e200, 4e200]
+    let tiny: [f64; 2] = [3e-200, 4e-200]
+    let zero: [f64; 2] = [0.0, 0.0]
+    assert scalar_is(norm2(x), 5.0, 1e-15)
+    assert scalar_is(norm2(zero), 0.0, 0.0)
+    let .Ok(b) = norm2(big) else { assert false
+        return }
+    let .Ok(t) = norm2(tiny) else { assert false
+        return }
+    assert (b / 5e200 - 1.0).abs() < 1e-15
+    assert (t / 5e-200 - 1.0).abs() < 1e-15
+}
+
+test "trace and Frobenius norm known fixture" {
+    let x: [f64; 4] = [1.0, 2.0, 3.0, 4.0]
+    let .Ok(a) = Matrix.from_row_major(2, 2, x) else { assert false
+        return }
+    assert scalar_is(a.trace(), 5.0, 0.0)
+    assert scalar_is(a.frobenius(), 30.0f64.sqrt(), 1e-14)
+    assert scalar_is(a.transpose().frobenius(), 30.0f64.sqrt(), 1e-14)
+    let .Ok(b) = Matrix.from_row_major(1, 4, x) else { assert false
+        return }
+    assert b.trace() is .Err(.DimensionMismatch)
+}
+
+test "dense arithmetic overflow rejects rather than returning infinity" {
+    let x: [f64; 1] = [1e308]
+    let y: [f64; 1] = [2.0]
+    let .Ok(a) = Matrix.from_row_major(1, 1, x) else { assert false
+        return }
+    let .Ok(b) = Matrix.from_row_major(1, 1, y) else { assert false
+        return }
+    assert matmul(a,b) is .Err(.NonFinite)
+    assert a.scale(2.0) is .Err(.NonFinite)
+    assert elementwise(a,a,.Add) is .Err(.NonFinite)
+    assert dot(x,y) is .Err(.NonFinite)
+    assert outer(x,y) is .Err(.NonFinite)
+}
+
+test "matrix multiplication transpose identity on varying fixtures" {
+    for i in 0..25u64 {
+        let t = i.to_f64() - 10.0
+        let x: [f64; 4] = [t, 1.0, 2.0, -t]
+        let y: [f64; 4] = [-2.0, t, 4.0, 3.0]
+        let .Ok(a) = Matrix.from_row_major(2, 2, x) else { assert false
+            return }
+        let .Ok(b) = Matrix.from_row_major(2, 2, y) else { assert false
+            return }
+        let .Ok(c) = matmul(a,b) else { assert false
+            return }
+        let .Ok(d) = matmul(b.transpose(),a.transpose()) else { assert false
+            return }
+        let flat = d.transpose().to_row_major()
+        // d is (ab)^T: recover c by transposing it back.
+        assert matrix_is(c, 2, 2, flat, 1e-12)
+    }
+}

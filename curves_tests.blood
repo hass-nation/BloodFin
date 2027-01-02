@@ -1,0 +1,205 @@
+namespace bloodfin.curves
+
+priv fn curve_near(a:f64,b:f64,tol:f64)->bool{(a-b).abs()<=tol}
+priv fn curve_value(r:Result<f64,CurveError>,v:f64,tol:f64)->bool{
+    match r{.Ok(a)=>curve_near(a,v,tol),.Err(_)=>false}
+}
+
+test "discount curve knot values and log-linear interpolation"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(d2)=bloodfin.time.Date.new(2026,1,1)else{assert false
+        return}
+    let .Ok(mid)=bloodfin.time.Date.new(2025,7,1)else{assert false
+        return}
+    let dates:[bloodfin.time.Date;2]=[d1,d2]
+    let dfs:[f64;2]=[0.95,0.90]
+    let .Ok(c)=Curve.new(a,.ThirtyE360,dates,dfs)else{assert false
+        return}
+    assert c.pillar_count()==2
+    assert curve_value(c.discount(a,.Reject),1.0,0.0)
+    assert curve_value(c.discount(d1,.Reject),0.95,0.0)
+    assert curve_value(c.discount(d2,.Reject),0.90,0.0)
+    assert curve_value(c.discount(mid,.Reject),(0.95f64*0.90).sqrt(),1e-14)
+    assert curve_value(c.discount_time(0.5,.Reject),0.95f64.sqrt(),1e-14)
+}
+
+test "forward and zero rates on flat continuously compounded curve"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(d2)=bloodfin.time.Date.new(2026,1,1)else{assert false
+        return}
+    let dates:[bloodfin.time.Date;2]=[d1,d2]
+    let dfs:[f64;2]=[(-0.03f64).exp(),(-0.06f64).exp()]
+    let .Ok(c)=Curve.new(a,.ThirtyE360,dates,dfs)else{assert false
+        return}
+    assert curve_value(c.zero_rate(d1,.Reject),0.03,1e-14)
+    assert curve_value(c.zero_rate(d2,.Reject),0.03,1e-14)
+    assert curve_value(c.forward_rate(d1,d2,.Continuous,.Reject),0.03,1e-14)
+    assert curve_value(c.forward_rate(d1,d2,.Simple,.Reject),0.03f64.expm1(),1e-14)
+    assert c.zero_rate(a,.Reject) is .Err(.OutOfDomain)
+}
+
+test "curve negative rates and explicit extrapolation"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(d2)=bloodfin.time.Date.new(2026,1,1)else{assert false
+        return}
+    let .Ok(d3)=bloodfin.time.Date.new(2027,1,1)else{assert false
+        return}
+    let dates:[bloodfin.time.Date;2]=[d1,d2]
+    let dfs:[f64;2]=[1.02,1.03]
+    let .Ok(c)=Curve.new(a,.ThirtyE360,dates,dfs)else{assert false
+        return}
+    assert curve_value(c.zero_rate(d1,.Reject),-(1.02f64.ln()),1e-14)
+    assert c.discount(d3,.Reject) is .Err(.OutOfDomain)
+    assert curve_value(c.discount(d3,.LogLinear),1.03*1.03/1.02,1e-14)
+    assert c.discount_time(-0.1,.LogLinear) is .Err(.OutOfDomain)
+}
+
+test "curve validates pillar ordering discount positivity and lengths"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(d2)=bloodfin.time.Date.new(2026,1,1)else{assert false
+        return}
+    let dup:[bloodfin.time.Date;2]=[d1,d1]
+    let rev:[bloodfin.time.Date;2]=[d2,d1]
+    let good:[bloodfin.time.Date;2]=[d1,d2]
+    let dfs:[f64;2]=[0.95,0.90]
+    let bad:[f64;2]=[0.95,0.0]
+    let short:[f64;1]=[0.95]
+    assert Curve.new(a,.ThirtyE360,dup,dfs) is .Err(.InvalidGrid)
+    assert Curve.new(a,.ThirtyE360,rev,dfs) is .Err(.InvalidGrid)
+    assert Curve.new(a,.ThirtyE360,good,bad) is .Err(.NonFinite)
+    assert Curve.new(a,.ThirtyE360,good,short) is .Err(.InvalidGrid)
+}
+
+test "curve rejects duplicate year fractions despite distinct dates"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2024,1,30)else{assert false
+        return}
+    let .Ok(d2)=bloodfin.time.Date.new(2024,1,31)else{assert false
+        return}
+    let dates:[bloodfin.time.Date;2]=[d1,d2]
+    let dfs:[f64;2]=[0.95,0.94]
+    assert Curve.new(a,.ThirtyE360,dates,dfs) is .Err(.InvalidGrid)
+}
+
+test "curve price signed cashflows analytic reference"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(d2)=bloodfin.time.Date.new(2026,1,1)else{assert false
+        return}
+    let dates:[bloodfin.time.Date;2]=[d1,d2]
+    let dfs:[f64;2]=[0.95,0.90]
+    let flows:[bloodfin.fixedincome.Cashflow;2]=[
+        bloodfin.fixedincome.Cashflow{payment:d1,amount:5.0},bloodfin.fixedincome.Cashflow{payment:d2,amount:105.0}]
+    let .Ok(c)=Curve.new(a,.ThirtyE360,dates,dfs)else{assert false
+        return}
+    assert curve_value(c.present_value(flows,.Reject),99.25,1e-12)
+    let spread:[bloodfin.fixedincome.Cashflow;2]=[
+        bloodfin.fixedincome.Cashflow{payment:d1,amount:-100.0},bloodfin.fixedincome.Cashflow{payment:d2,amount:100.0}]
+    assert curve_value(c.present_value(spread,.Reject),-5.0,1e-12)
+}
+
+test "bootstrap zero and coupon instrument with interior coupon interpolation"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(mid)=bloodfin.time.Date.new(2025,7,1)else{assert false
+        return}
+    let .Ok(d2)=bloodfin.time.Date.new(2026,1,1)else{assert false
+        return}
+    let zero:[bloodfin.fixedincome.Cashflow;1]=[bloodfin.fixedincome.Cashflow{payment:d1,amount:100.0}]
+    let coupons:[bloodfin.fixedincome.Cashflow;3]=[
+        bloodfin.fixedincome.Cashflow{payment:d1,amount:5.0},
+        bloodfin.fixedincome.Cashflow{payment:mid,amount:5.0},
+        bloodfin.fixedincome.Cashflow{payment:d2,amount:105.0}]
+    let price=5.0*0.95+5.0*(0.95f64*0.90).sqrt()+105.0*0.90
+    let .Ok(i1)=CalibrationInstrument.new(d1,95.0,zero)else{assert false
+        return}
+    let .Ok(i2)=CalibrationInstrument.new(d2,price,coupons)else{assert false
+        return}
+    let instruments:[CalibrationInstrument;2]=[i1,i2]
+    let cfg=BootstrapConfig{min_logdf:-2.0,max_logdf:2.0,price_tol:1e-10}
+    let .Ok(result)=bootstrap(a,.ThirtyE360,instruments,cfg)else{assert false
+        return}
+    assert result.reports.len()==2
+    assert curve_value(result.curve.discount(d1,.Reject),0.95,1e-11)
+    assert curve_value(result.curve.discount(d2,.Reject),0.90,1e-11)
+    assert curve_value(result.curve.present_value(zero,.Reject),95.0,1e-10)
+    assert curve_value(result.curve.present_value(coupons,.Reject),price,1e-10)
+    assert result.reports[0].price_residual.abs()<=1e-10
+    assert result.reports[1].price_residual.abs()<=1e-10
+}
+
+test "bootstrap accepts negative implied zero yield"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let zero:[bloodfin.fixedincome.Cashflow;1]=[bloodfin.fixedincome.Cashflow{payment:d1,amount:100.0}]
+    let .Ok(i1)=CalibrationInstrument.new(d1,102.0,zero)else{assert false
+        return}
+    let instruments:[CalibrationInstrument;1]=[i1]
+    let cfg=BootstrapConfig{min_logdf:-2.0,max_logdf:2.0,price_tol:1e-10}
+    let .Ok(result)=bootstrap(a,.ThirtyE360,instruments,cfg)else{assert false
+        return}
+    assert curve_value(result.curve.discount(d1,.Reject),1.02,1e-11)
+}
+
+test "bootstrap instrument rejects negative final and wrong maturity"{
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(d2)=bloodfin.time.Date.new(2026,1,1)else{assert false
+        return}
+    let negative:[bloodfin.fixedincome.Cashflow;1]=[bloodfin.fixedincome.Cashflow{payment:d1,amount:-100.0}]
+    let positive:[bloodfin.fixedincome.Cashflow;1]=[bloodfin.fixedincome.Cashflow{payment:d1,amount:100.0}]
+    assert CalibrationInstrument.new(d1,95.0,negative) is .Err(.InvalidInstrument)
+    assert CalibrationInstrument.new(d2,95.0,positive) is .Err(.InvalidInstrument)
+    assert CalibrationInstrument.new(d1,0.0,positive) is .Err(.InvalidInstrument)
+}
+
+test "bootstrap unbracketed and invalid config"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let zero:[bloodfin.fixedincome.Cashflow;1]=[bloodfin.fixedincome.Cashflow{payment:d1,amount:100.0}]
+    let .Ok(i)=CalibrationInstrument.new(d1,500.0,zero)else{assert false
+        return}
+    let instruments:[CalibrationInstrument;1]=[i]
+    let cfg=BootstrapConfig{min_logdf:-1.0,max_logdf:1.0,price_tol:1e-10}
+    assert bootstrap(a,.ThirtyE360,instruments,cfg) is .Err(.Unbracketed)
+    let bad=BootstrapConfig{min_logdf:1.0,max_logdf:-1.0,price_tol:1e-10}
+    assert bootstrap(a,.ThirtyE360,instruments,bad) is .Err(.InvalidCalibration)
+}
+
+test "discount rejects after last calendar pillar when day count collapses dates"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2024,1,30)else{assert false
+        return}
+    let .Ok(d2)=bloodfin.time.Date.new(2024,1,31)else{assert false
+        return}
+    let dates:[bloodfin.time.Date;1]=[d1]
+    let dfs:[f64;1]=[0.99]
+    let .Ok(c)=Curve.new(a,.ThirtyE360,dates,dfs)else{assert false
+        return}
+    assert c.discount(d2,.Reject) is .Err(.OutOfDomain)
+    assert curve_value(c.discount(d2,.LogLinear),0.99,0.0)
+    assert c.zero_rate(d2,.Reject) is .Err(.OutOfDomain)
+    assert c.forward_rate(a,d2,.Continuous,.Reject) is .Err(.OutOfDomain)
+}

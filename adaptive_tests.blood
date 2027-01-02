@@ -1,0 +1,143 @@
+namespace bloodfin.numerics
+
+priv fn adaptive_near(a:f64,b:f64,tol:f64)->bool{(a-b).abs()<=tol}
+priv fn cfg_min()->MinConfig{MinConfig{x_tol:1e-10,max_iter:200}}
+priv fn cfg_adaptive()->AdaptiveConfig{AdaptiveConfig{abs_tol:1e-12,rel_tol:1e-12,max_evaluations:100000,max_depth:24}}
+
+test "golden section convex quadratic interior minimum" {
+    let .Ok(r)=minimize(-4.0,5.0,cfg_min()){x=>Option.Some((x-1.25)*(x-1.25)+2.0)} else{assert false
+        return}
+    assert r.status is .Converged
+    assert adaptive_near(r.x,1.25,1e-7)
+    assert adaptive_near(r.value,2.0,1e-12)
+    assert r.hi-r.lo<=1e-10
+    assert r.evaluations<=4+r.iterations
+}
+
+test "golden section monotone endpoints and constant objective" {
+    let .Ok(l)=minimize(0.0,3.0,cfg_min()){x=>Option.Some(x)} else{assert false
+        return}
+    let .Ok(r)=minimize(0.0,3.0,cfg_min()){x=>Option.Some(-x)} else{assert false
+        return}
+    let .Ok(c)=minimize(0.0,3.0,cfg_min()){_=>Option.Some(5.0)} else{assert false
+        return}
+    assert l.x==0.0
+    assert l.value==0.0
+    assert r.x==3.0
+    assert r.value == -3.0
+    assert c.value==5.0
+    assert l.status is .Converged
+    assert r.status is .Converged
+    assert c.status is .Converged
+}
+
+test "minimization bounded budget and machine precision stall" {
+    let small=MinConfig{x_tol:1e-15,max_iter:1}
+    let .Ok(r)=minimize(0.0,10.0,small){x=>Option.Some((x-3.0)*(x-3.0))} else{assert false
+        return}
+    assert r.status is .IterationLimit
+    assert r.iterations==1
+    assert r.evaluations<=5
+    let cfg=MinConfig{x_tol:1e-17,max_iter:10}
+    let .Ok(s)=minimize(1.0,1.0000000000000002,cfg){x=>Option.Some(x)} else{assert false
+        return}
+    assert s.status is .Stalled
+}
+
+test "minimizer validates arguments undefined and nonfinite evaluations" {
+    let bad=MinConfig{x_tol:0.0,max_iter:1}
+    assert minimize(0.0,1.0,bad){x=>Option.Some(x)} is .Err(.InvalidTolerance)
+    assert minimize(1.0,0.0,cfg_min()){x=>Option.Some(x)} is .Err(.InvalidInterval)
+    assert minimize(0.0,1.0,cfg_min()){_=>Option.None} is .Err(.UndefinedValue)
+    assert minimize(0.0,1.0,cfg_min()){_=>Option.Some(std.f64.NAN)} is .Err(.NonFinite)
+}
+
+test "adaptive Simpson quartic analytical integral and evaluation counts" {
+    let .Ok(r)=adaptive_integrate(0.0,1.0,cfg_adaptive()){x=>Option.Some(x*x*x*x)} else{assert false
+        return}
+    assert r.status is .EstimatedConvergence
+    assert r.unresolved_panels==0
+    assert r.accepted_panels>1
+    assert r.evaluations>5
+    assert adaptive_near(r.value,0.2,1e-12)
+    let .Some(e)=r.estimated_error else{assert false
+        return}
+    assert e>=0.0
+    assert e<=2e-12
+}
+
+test "adaptive cubic exact with one accepted panel" {
+    let .Ok(r)=adaptive_integrate(0.0,2.0,cfg_adaptive()){x=>Option.Some(x*x*x)} else{assert false
+        return}
+    assert r.status is .EstimatedConvergence
+    assert r.accepted_panels==1
+    assert r.evaluations==5
+    assert adaptive_near(r.value,4.0,1e-13)
+}
+
+test "adaptive sine reversed and zero width intervals" {
+    let .Ok(a)=adaptive_integrate(0.0,std.f64.PI,cfg_adaptive()){x=>Option.Some(x.sin())} else{assert false
+        return}
+    let .Ok(b)=adaptive_integrate(std.f64.PI,0.0,cfg_adaptive()){x=>Option.Some(x.sin())} else{assert false
+        return}
+    let .Ok(z)=adaptive_integrate(2.0,2.0,cfg_adaptive()){_=>Option.None} else{assert false
+        return}
+    assert a.status is .EstimatedConvergence
+    assert b.status is .EstimatedConvergence
+    assert adaptive_near(a.value,2.0,1e-12)
+    assert adaptive_near(b.value,-2.0,1e-12)
+    assert a.evaluations==b.evaluations
+    assert z.value==0.0
+    assert z.evaluations==0
+}
+
+test "adaptive exponential integral" {
+    let .Ok(r)=adaptive_integrate(0.0,5.0,cfg_adaptive()){x=>Option.Some((-x).exp())} else{assert false
+        return}
+    assert r.status is .EstimatedConvergence
+    assert adaptive_near(r.value,1.0-(-5.0f64).exp(),2e-12)
+}
+
+test "adaptive evaluation budget returns whole interval coarse estimate" {
+    let cfg=AdaptiveConfig{abs_tol:1e-12,rel_tol:0.0,max_evaluations:3,max_depth:10}
+    let .Ok(r)=adaptive_integrate(0.0,1.0,cfg){x=>Option.Some(x*x*x*x)} else{assert false
+        return}
+    assert r.status is .EvaluationLimit
+    assert r.evaluations==3
+    assert r.unresolved_panels==1
+    assert r.estimated_error is .None
+    assert adaptive_near(r.value,5.0/24.0,1e-12)
+}
+
+test "adaptive depth exhaustion has no error certificate" {
+    let cfg=AdaptiveConfig{abs_tol:1e-30,rel_tol:0.0,max_evaluations:100,max_depth:1}
+    let .Ok(r)=adaptive_integrate(0.0,1.0,cfg){x=>Option.Some(x*x*x*x)} else{assert false
+        return}
+    assert r.status is .DepthLimit
+    assert r.unresolved_panels>0
+    assert r.estimated_error is .None
+    assert r.value.is_finite()
+}
+
+test "adaptive invalid config and undefined integrand" {
+    let cfg=AdaptiveConfig{abs_tol:0.0,rel_tol:0.0,max_evaluations:100,max_depth:1}
+    assert adaptive_integrate(0.0,1.0,cfg){x=>Option.Some(x)} is .Err(.InvalidTolerance)
+    assert adaptive_integrate(0.0,1.0,cfg_adaptive()){_=>Option.None} is .Err(.UndefinedValue)
+    assert adaptive_integrate(0.0,1.0,cfg_adaptive()){_=>Option.Some(std.f64.INFINITY)} is .Err(.NonFinite)
+    assert adaptive_integrate(1.0,1.0000000000000002,cfg_adaptive()){x=>Option.Some(x)} is .Err(.InvalidInterval)
+}
+
+test "adaptive error budget and evaluation cap honoured over multiple tolerances" {
+    let tolerances:[f64;4]=[1e-4,1e-6,1e-8,1e-10]
+    let prior=0u64
+    for tol in tolerances{
+        let cfg=AdaptiveConfig{abs_tol:tol,rel_tol:0.0,max_evaluations:10000,max_depth:24}
+        let .Ok(r)=adaptive_integrate(0.0,1.0,cfg){x=>Option.Some(x.exp())} else{assert false
+            return}
+        assert r.status is .EstimatedConvergence
+        assert r.evaluations>=prior
+        assert r.evaluations<=cfg.max_evaluations
+        assert adaptive_near(r.value,1.0f64.exp()-1.0,tol)
+        prior=r.evaluations
+    }
+}

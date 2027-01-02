@@ -1,0 +1,212 @@
+namespace bloodfin.regression
+
+@derive(Copy)
+pub enum RegressionError { InvalidDesign, InvalidWeights, LengthMismatch, NonFinite, RankDeficient, NumericalFailure }
+@derive(Copy)
+pub struct FitMetrics {
+    pub observations: u64,
+    pub positive_weight_count: u64,
+    pub parameters: u64,
+    pub residual_df: u64,
+    pub weight_scale: f64,
+    pub normalized_weight_sum: f64,
+    pub rss: f64,
+    pub tss: f64,
+    pub rmse: f64,
+    pub r_squared: Option<f64>,
+    pub adjusted_r_squared: Option<f64>,
+    pub residual_variance: Option<f64>,
+}
+pub struct Fit {
+    priv beta: Vec<f64>,
+    priv fitted: Vec<f64>,
+    priv residuals: Vec<f64>,
+    priv leverage: Vec<f64>,
+    priv se: Option<Vec<f64>>,
+    priv info: FitMetrics,
+    priv feature_count: u64,
+    priv intercept: bool,
+}
+pub fn Fit.coefficients(f: Fit) -> Vec<f64> { f.beta.clone() }
+pub fn Fit.fitted_values(f: Fit) -> Vec<f64> { f.fitted.clone() }
+pub fn Fit.residual_values(f: Fit) -> Vec<f64> { f.residuals.clone() }
+pub fn Fit.leverages(f: Fit) -> Vec<f64> { f.leverage.clone() }
+pub fn Fit.standard_errors(f: Fit) -> Option<Vec<f64>> { f.se.clone() }
+pub fn Fit.metrics(f: Fit) -> FitMetrics { f.info }
+
+priv fn get_sum(s: bloodfin.numerics.Sum) -> Result<f64, RegressionError> {
+    match s.value() { .Ok(v) => .Ok(v), .Err(_) => .Err(.NonFinite) }
+}
+
+priv fn design(x: bloodfin.linalg.Matrix, include_intercept: bool) -> Result<bloodfin.linalg.Matrix, RegressionError> {
+    if !include_intercept { return .Ok(x.clone()) }
+    let n = x.rows()
+    let k = x.cols()+1
+    // Match the underlying Matrix allocation limit before allocating.
+    if n > 4000000/k { return .Err(.InvalidDesign) }
+    let data = Vec.with_capacity<f64>(n*k)
+    for i in 0..n {
+        data.push(1.0)
+        for j in 0..x.cols() {
+            match x.get(i,j) { .Ok(v) => data.push(v), .Err(_) => return .Err(.NumericalFailure) }
+        }
+    }
+    match bloodfin.linalg.Matrix.from_row_major(n,k,data) { .Ok(m) => .Ok(m), .Err(_) => .Err(.InvalidDesign) }
+}
+
+pub fn Fit.predict(f: Fit, x: bloodfin.linalg.Matrix) -> Result<Vec<f64>, RegressionError> {
+    if x.cols() != f.feature_count { return .Err(.LengthMismatch) }
+    let .Ok(d) = design(x,f.intercept) else { return .Err(.InvalidDesign) }
+    match bloodfin.linalg.matvec(d,f.beta) { .Ok(v) => .Ok(v), .Err(_) => .Err(.NumericalFailure) }
+}
+
+// Compute row norms of sqrt(variance)*R^-1 with scaled sums of squares.
+// Failure to represent a diagnostic does not discard a valid fitted model.
+priv fn coefficient_errors(r: bloodfin.linalg.Matrix, variance: f64) -> Option<Vec<f64>> {
+    let k = r.rows()
+    let scales = Vec.filled<f64>(k,0.0)
+    let ssq = Vec.filled<f64>(k,0.0)
+    for column in 0..k {
+        let z = Vec.filled<f64>(k,0.0)
+        let i = k
+        while i > 0 {
+            i -= 1
+            let s = bloodfin.numerics.Sum.new()
+            let rhs = if i == column { variance.sqrt() } else { 0.0 }
+            if !s.add(rhs) { return .None }
+            for j in i+1..k {
+                let .Ok(v) = r.get(i,j) else { return .None }
+                if !s.add(-v*z[j]) { return .None }
+            }
+            let .Ok(v) = get_sum(s) else { return .None }
+            let .Ok(pivot) = r.get(i,i) else { return .None }
+            z[i] = v/pivot
+            if !z[i].is_finite() { return .None }
+            let a = z[i].abs()
+            if a > scales[i] {
+                let ratio = scales[i]/a
+                ssq[i] = 1.0 + ssq[i]*ratio*ratio
+                scales[i] = a
+            } else if a > 0.0 {
+                let ratio = a/scales[i]
+                ssq[i] += ratio*ratio
+            }
+        }
+    }
+    let se = Vec.with_capacity<f64>(k)
+    for i in 0..k {
+        let v = scales[i]*ssq[i].sqrt()
+        if !v.is_finite() { return .None }
+        se.push(v)
+    }
+    .Some(se)
+}
+pub fn fit_ols(x: bloodfin.linalg.Matrix, y: [f64], intercept: bool, tol: f64) -> Result<Fit,RegressionError> {
+    let weights = Vec.filled<f64>(x.rows(),1.0)
+    fit_wls(x,y,weights,intercept,tol)
+}
+
+// Reliability-weighted least squares. Normalize all weights by max(w);
+// fitted coefficients are invariant to common positive rescaling.
+pub fn fit_wls(x: bloodfin.linalg.Matrix, y: [f64], weights: [f64], intercept: bool, tol: f64) -> Result<Fit,RegressionError> {
+    let n = x.rows()
+    if n != y.len() || n != weights.len() { return .Err(.LengthMismatch) }
+    if !tol.is_finite() || tol < 0.0 || tol >= 1.0 { return .Err(.InvalidDesign) }
+    let maximum: f64 = 0.0
+    let positive: u64 = 0
+    for i in 0..n {
+        if !y[i].is_finite() || !weights[i].is_finite() { return .Err(.NonFinite) }
+        if weights[i] < 0.0 { return .Err(.InvalidWeights) }
+        if weights[i] > 0.0 { positive += 1 }
+        maximum = maximum.max(weights[i])
+    }
+    if maximum == 0.0 { return .Err(.InvalidWeights) }
+    let .Ok(d) = design(x,intercept) else { return .Err(.InvalidDesign) }
+    let k = d.cols()
+    if positive < k { return .Err(.RankDeficient) }
+    let wn = Vec.with_capacity<f64>(n)
+    let root_w = Vec.with_capacity<f64>(n)
+    let dy = Vec.with_capacity<f64>(n)
+    let wd = Vec.with_capacity<f64>(n*k)
+    let weight_sum = bloodfin.numerics.Sum.new()
+    for i in 0..n {
+        let w = weights[i]/maximum
+        if weights[i] > 0.0 && w == 0.0 { return .Err(.InvalidWeights) }
+        let scale = w.sqrt()
+        wn.push(w)
+        root_w.push(scale)
+        dy.push(y[i]*scale)
+        if !weight_sum.add(w) { return .Err(.NonFinite) }
+        for j in 0..k {
+            let .Ok(v) = d.get(i,j) else { return .Err(.NumericalFailure) }
+            wd.push(v*scale)
+        }
+    }
+    let .Ok(total_w) = get_sum(weight_sum) else { return .Err(.NonFinite) }
+    let .Ok(a) = bloodfin.linalg.Matrix.from_row_major(n,k,wd) else { return .Err(.InvalidDesign) }
+    let f = match bloodfin.linalg.qr_factor(a,tol) {
+        .Ok(v) => v,
+        .Err(.RankDeficient) => return .Err(.RankDeficient),
+        .Err(_) => return .Err(.NumericalFailure),
+    }
+    let .Ok(beta) = f.solve_least_squares(dy) else { return .Err(.NumericalFailure) }
+    let .Ok(fitted) = bloodfin.linalg.matvec(d,beta) else { return .Err(.NumericalFailure) }
+    let average = if intercept {
+        match bloodfin.stats.weighted_mean(y,wn) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(.NumericalFailure),
+        }
+    } else { 0.0 }
+    let residuals = Vec.with_capacity<f64>(n)
+    let rss_sum = bloodfin.numerics.Sum.new()
+    let tss_sum = bloodfin.numerics.Sum.new()
+    for i in 0..n {
+        let r = y[i]-fitted[i]
+        if !r.is_finite() { return .Err(.NonFinite) }
+        residuals.push(r)
+        if wn[i] > 0.0 {
+            let wr = root_w[i]*r
+            let wt = root_w[i]*(y[i]-average)
+            if !rss_sum.add(wr*wr) || !tss_sum.add(wt*wt) { return .Err(.NonFinite) }
+        }
+    }
+    let .Ok(rss) = get_sum(rss_sum) else { return .Err(.NonFinite) }
+    let .Ok(tss) = get_sum(tss_sum) else { return .Err(.NonFinite) }
+    let q = f.q()
+    let leverage = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let s = bloodfin.numerics.Sum.new()
+        for j in 0..k {
+            let .Ok(v) = q.get(i,j) else { return .Err(.NumericalFailure) }
+            if !s.add(v*v) { return .Err(.NonFinite) }
+        }
+        let .Ok(v) = get_sum(s) else { return .Err(.NonFinite) }
+        if v < 0.0 || v > 1.0+1e-10 { return .Err(.NumericalFailure) }
+        leverage.push(v.min(1.0))
+    }
+    let df = positive-k
+    let r2: Option<f64> = .None
+    let adjusted: Option<f64> = .None
+    let variance: Option<f64> = .None
+    let se: Option<Vec<f64>> = .None
+    if tss > 0.0 {
+        let v = 1.0-rss/tss
+        if v.is_finite() {
+            r2 = .Some(v)
+            if df > 0 {
+                let total_df = if intercept { positive-1 } else { positive }
+                let adj = 1.0 - (1.0-v)*total_df.to_f64()/df.to_f64()
+                if adj.is_finite() { adjusted = .Some(adj) }
+            }
+        }
+    }
+    if df > 0 {
+        let var = rss/df.to_f64()
+        variance = .Some(var)
+        se = coefficient_errors(f.r(),var)
+    }
+    let info = FitMetrics { observations:n,positive_weight_count:positive,parameters:k,residual_df:df,
+        weight_scale:maximum,normalized_weight_sum:total_w,rss,tss,rmse:(rss/total_w).sqrt(),
+        r_squared:r2,adjusted_r_squared:adjusted,residual_variance:variance }
+    .Ok(Fit { beta,fitted,residuals,leverage,se,info,feature_count:x.cols(),intercept })
+}

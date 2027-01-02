@@ -1,0 +1,96 @@
+namespace bloodfin.models
+priv fn near_model(x:f64,y:f64,tol:f64)->bool{(x-y).abs()<=tol}
+test "Vasicek bond matches independent affine expression"{
+    let p=Vasicek{speed:0.4,level:0.05,volatility:0.15}
+    let .Ok(v)=p.zero_price(0.03,2.0)else{assert false
+        return}
+    assert near_model(v,0.946209836154775,1e-12)
+    let .Ok(z)=p.zero_price(0.03,0.0)else{assert false
+        return}
+    assert z==1.0
+}
+test "Vasicek Brownian limit and negative short rates"{
+    let p=Vasicek{speed:0.0,level:0.05,volatility:0.15}
+    let .Ok(v)=p.zero_price(-0.03,2.0)else{assert false
+        return}
+    assert near_model(v,(0.06f64+0.15*0.15*8.0/6.0).exp(),1e-12)
+    let .Ok(w)=Vasicek{speed:1e-12,..p}.zero_price(-0.03,2.0)else{assert false
+        return}
+    assert near_model(v,w,1e-12)
+}
+test "CIR bond matches independent affine formula"{
+    let p=CIR{speed:0.4,level:0.05,volatility:0.15}
+    let .Ok(v)=p.zero_price(0.03,2.0)else{assert false
+        return}
+    assert near_model(v,0.9306306471204189,1e-12)
+    let .Ok(z)=p.zero_price(0.03,0.0)else{assert false
+        return}
+    assert z==1.0
+}
+test "CIR deterministic bond and exact conditional moments"{
+    let p=CIR{speed:0.4,level:0.05,volatility:0.15}
+    let a=(-0.8f64).exp()
+    let .Ok(m)=p.conditional_mean(0.03,2.0)else{assert false
+        return}
+    let .Ok(v)=p.conditional_variance(0.03,2.0)else{assert false
+        return}
+    assert near_model(m,0.05+(0.03-0.05)*a,1e-14)
+    let expected=0.03*0.15*0.15*a*(1.0-a)/0.4+0.05*0.15*0.15*(1.0-a)*(1.0-a)/0.8
+    assert near_model(v,expected,1e-14)
+    let .Ok(d)=CIR{volatility:0.0,..p}.zero_price(0.03,2.0)else{assert false
+        return}
+    assert near_model(d,(-(0.1+(0.03-0.05)*(1.0-a)/0.4)).exp(),1e-14)
+}
+test "CIR projection flag and Feller condition"{
+    let p=CIR{speed:0.4,level:0.05,volatility:0.15}
+    let .Ok(r)=p.projected_step(0.01,1.0,-10.0)else{assert false
+        return}
+    assert r.clipped && r.variance==0.0
+    let .Ok(f)=p.feller()else{assert false
+        return}
+    assert f
+    let .Ok(g)=CIR{volatility:1.0,..p}.feller()else{assert false
+        return}
+    assert !g
+}
+test "Heston exact reduction to constant variance GBM when variance fixed"{
+    let h=Heston{rate:0.05,dividend:0.02,speed:1.0,level:0.04,vol_of_variance:0.0,rho:-0.6}
+    let .Ok(r)=h.step(HestonState{spot:100.0,variance:0.04},0.25,2.0,-1.0)else{assert false
+        return}
+    assert near_model(r.state.spot,100.0*(0.2025f64).exp(),1e-12)
+    assert near_model(r.state.variance,0.04,1e-14)
+    assert !r.clipped
+}
+test "Heston correlated shock controls variance at rho endpoint"{
+    let h=Heston{rate:0.05,dividend:0.02,speed:1.0,level:0.04,vol_of_variance:0.1,rho:-1.0}
+    let .Ok(r)=h.step(HestonState{spot:100.0,variance:0.04},0.25,2.0,99.0)else{assert false
+        return}
+    assert near_model(r.state.variance,0.02,1e-14)
+}
+test "Heston MC zero vol of variance agrees with analytic BSM"{
+    let h=Heston{rate:0.05,dividend:0.02,speed:1.0,level:0.04,vol_of_variance:0.0,rho:-0.6}
+    let .Ok(r)=h.european_mc(HestonState{spot:100.0,variance:0.04},100.0,1.0,.Call,4000,4,7719)else{assert false
+        return}
+    let p=bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:0.2}
+    let exact=bloodfin.pricing.price(.Call,p)??-1.0
+    assert (r.price-exact).abs()<4.0*r.standard_error
+    assert r.clipped_steps==0 && r.paths==4000 && r.steps==4
+}
+test "model invalid parameters and states refused"{
+    assert CIR{speed:-1.0,level:0.05,volatility:0.15}.zero_price(0.03,2.0) is .Err(.InvalidParameters)
+    assert CIR{speed:0.4,level:0.05,volatility:0.15}.zero_price(-0.03,2.0) is .Err(.InvalidState)
+    assert Vasicek{speed:0.4,level:0.05,volatility:0.15}.zero_price(0.03,-2.0) is .Err(.InvalidTime)
+    let h=Heston{rate:0.05,dividend:0.02,speed:1.0,level:0.04,vol_of_variance:0.1,rho:2.0}
+    assert h.step(HestonState{spot:100.0,variance:0.04},0.25,2.0,1.0) is .Err(.InvalidParameters)
+}
+test "Heston stochastic variance accounting and reproducibility"{
+    let p=Heston{rate:0.03,dividend:0.01,speed:0.1,level:0.01,vol_of_variance:0.8,rho:-0.7}
+    let s=HestonState{spot:100.0,variance:0.01}
+    let .Ok(a)=p.european_mc(s,100.0,1.0,.Put,250,8,2718)else{assert false
+        return}
+    let .Ok(b)=p.european_mc(s,100.0,1.0,.Put,250,8,2718)else{assert false
+        return}
+    assert a.price>=0.0 && a.standard_error>0.0
+    assert a.clipped_steps>0 && a.clipped_steps<=a.paths*a.steps
+    assert a.price==b.price && a.clipped_steps==b.clipped_steps
+}

@@ -1,0 +1,102 @@
+namespace bloodfin.volatility
+priv fn close_vol(a:f64,b:f64,tol:f64)->bool{(a-b).abs()<=tol}
+priv fn sample_surface()->Result<Surface,SurfaceError>{
+    // Total variances are [0.04,0.09] then [0.08,0.18].
+    Surface.new([1.0f64,2.0],[-0.1f64,0.1],[0.2f64,0.3,0.2,0.3])
+}
+test "exact knots and bilinear total variance"{
+    let .Ok(s)=sample_surface()else{assert false
+        return}
+    assert s.shape()==(2,2)
+    let .Ok(k)=s.implied_vol(1.0,-0.1)else{assert false
+        return}
+    let .Ok(w)=s.total_variance(1.5,0.0)else{assert false
+        return}
+    assert close_vol(k,0.2,1e-14)
+    assert close_vol(w,0.0975,1e-14)
+}
+test "short maturity zero anchor and strike conversion"{
+    let .Ok(s)=sample_surface()else{assert false
+        return}
+    let .Ok(z)=s.total_variance(0.0,0.0)else{assert false
+        return}
+    let .Ok(w)=s.total_variance(0.5,0.0)else{assert false
+        return}
+    let .Ok(v)=s.at_strike(0.5,100.0,100.0)else{assert false
+        return}
+    assert z==0.0
+    assert close_vol(w,0.0325,1e-14)
+    assert close_vol(v,(0.065f64).sqrt(),1e-14)
+}
+test "calendar monotonicity at interpolated strikes and times"{
+    let .Ok(s)=sample_surface()else{assert false
+        return}
+    for k in [-0.1f64,-0.05,0.0,0.05,0.1]{
+        let prev=0.0
+        for t in [0.25f64,0.5,1.0,1.25,1.5,1.75,2.0]{
+            let .Ok(w)=s.total_variance(t,k)else{assert false
+                return}
+            assert w>=prev
+            prev=w
+        }
+    }
+}
+test "reject malformed grids and decreasing total variance"{
+    assert Surface.new([1.0f64,2.0],[0.0f64],[0.4f64,0.1]) is .Err(.CalendarViolation)
+    assert Surface.new([1.0f64,1.0],[0.0f64],[0.2f64,0.2]) is .Err(.InvalidGrid)
+    assert Surface.new([1.0f64],[0.0f64,0.0],[0.2f64,0.2]) is .Err(.InvalidGrid)
+    assert Surface.new([1.0f64],[0.0f64,1.0],[0.2f64]) is .Err(.InvalidGrid)
+    assert Surface.new([1.0f64],[0.0f64],[-0.2f64]) is .Err(.InvalidVolatility)
+}
+test "reject extrapolation and expiry implied volatility"{
+    let .Ok(s)=sample_surface()else{assert false
+        return}
+    assert s.implied_vol(0.0,0.0) is .Err(.OutOfDomain)
+    assert s.total_variance(2.01,0.0) is .Err(.OutOfDomain)
+    assert s.total_variance(1.0,0.11) is .Err(.OutOfDomain)
+    assert s.total_variance(-1.0,0.0) is .Err(.OutOfDomain)
+    assert s.at_strike(1.0,0.0,100.0) is .Err(.InvalidGrid)
+}
+test "singleton zero-vol grid"{
+    let .Ok(s)=Surface.new([2.0f64],[0.0f64],[0.0f64])else{assert false
+        return}
+    let .Ok(v)=s.implied_vol(1.0,0.0)else{assert false
+        return}
+    assert v==0.0
+}
+priv fn example()->bloodfin.pricing.European{
+    bloodfin.pricing.European{spot:98.0,strike:100.0,years:1.2,rate:0.04,dividend:0.015,volatility:0.23}
+}
+priv fn bumps()->Bumps{Bumps{spot:0.01,years:0.0001,rate:0.00001,volatility:0.00001}}
+test "independent numerical Greeks agree with analytic call and put"{
+    for side in [bloodfin.pricing.Side.Call,bloodfin.pricing.Side.Put]{
+        let p=example()
+        let .Some(a)=bloodfin.pricing.greeks(side,p)else{assert false
+            return}
+        let .Ok(g)=numerical_greeks(.Analytic,side,p,bumps())else{assert false
+            return}
+        assert close_vol(g.delta,a.delta,1e-7)
+        assert close_vol(g.gamma,a.gamma,1e-7)
+        assert close_vol(g.theta,a.theta,1e-5)
+        assert close_vol(g.rho,a.rho,1e-5)
+        assert close_vol(g.vega,a.vega,1e-5)
+    }
+}
+test "tree Greeks maintain sensible directional sensitivities"{
+    let p=example()
+    let h=Bumps{spot:2.0,years:0.01,rate:0.001,volatility:0.001}
+    let .Ok(g)=numerical_greeks(.EuropeanTree(128),.Call,p,h)else{assert false
+        return}
+    assert g.delta>0.0 && g.delta<1.0
+    assert g.vega>0.0 && g.rho>0.0
+    let .Ok(a)=numerical_greeks(.AmericanTree(64),.Put,p,h)else{assert false
+        return}
+    assert a.delta<0.0 && a.delta>=-1.0
+    assert a.vega>0.0
+}
+test "bump validation rejects crossing lower bounds and cancellation"{
+    assert numerical_greeks(.Analytic,.Call,example(),Bumps{spot:100.0,..bumps()}) is .Err(.InvalidBump)
+    assert numerical_greeks(.Analytic,.Call,example(),Bumps{volatility:0.5,..bumps()}) is .Err(.InvalidBump)
+    assert numerical_greeks(.Analytic,.Call,example(),Bumps{spot:1e-30,..bumps()}) is .Err(.InvalidBump)
+    assert numerical_greeks(.EuropeanTree(0),.Call,example(),bumps()) is .Err(.PricingFailure)
+}

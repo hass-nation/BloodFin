@@ -1,0 +1,122 @@
+namespace bloodfin.volatility
+
+@derive(Copy)
+pub enum SurfaceError{InvalidGrid,InvalidVolatility,CalendarViolation,OutOfDomain,NonFinite}
+pub struct Surface{
+    priv times:Vec<f64>,priv strikes:Vec<f64>,priv total:Vec<f64>,
+}
+pub fn Surface.new(times:[f64],log_moneyness:[f64],vols:[f64])->Result<Surface,SurfaceError>{
+    let n=times.len()
+    let m=log_moneyness.len()
+    if n==0 || m==0 || vols.len()/m!=n || vols.len()%m!=0{return .Err(.InvalidGrid)}
+    let ts=Vec.new<f64>()
+    let ks=Vec.new<f64>()
+    let vs=Vec.new<f64>()
+    for i in 0..n{
+        let t=times[i]
+        if !t.is_finite() || t<=0.0 || (i>0 && t<=times[i-1]){return .Err(.InvalidGrid)}
+        ts.push(t)
+    }
+    for j in 0..m{
+        let k=log_moneyness[j]
+        if !k.is_finite() || (j>0 && (k<=log_moneyness[j-1] || !(k-log_moneyness[j-1]).is_finite())){return .Err(.InvalidGrid)}
+        ks.push(k)
+    }
+    for i in 0..n{
+        for j in 0..m{
+            let v=vols[i*m+j]
+            if !v.is_finite() || v<0.0{return .Err(.InvalidVolatility)}
+            let root=v*times[i].sqrt()
+            let w=root*root
+            if !w.is_finite(){return .Err(.NonFinite)}
+            if i>0 && w<vs[(i-1)*m+j]{return .Err(.CalendarViolation)}
+            vs.push(w)
+        }
+    }
+    .Ok(Surface{times:ts,strikes:ks,total:vs})
+}
+pub fn Surface.shape(s:Surface)->(u64,u64){(s.times.len(),s.strikes.len())}
+priv fn bracket(x:[f64],v:f64)->(u64,u64){
+    let lo:u64=0
+    let hi=x.len()-1
+    if v<=x[lo]{return (lo,lo)}
+    if v>=x[hi]{return (hi,hi)}
+    while hi-lo>1{
+        let mid=lo+(hi-lo)/2
+        if v<x[mid]{hi=mid}else{lo=mid}
+    }
+    (lo,hi)
+}
+priv fn row_variance(s:Surface,row:u64,k:f64)->f64{
+    let (a,b)=bracket(s.strikes,k)
+    let m=s.strikes.len()
+    let va=s.total[row*m+a]
+    if a==b{return va}
+    let w=(k-s.strikes[a])/(s.strikes[b]-s.strikes[a])
+    va*(1.0-w)+s.total[row*m+b]*w
+}
+// Anchor total variance at zero maturity; reject outside the strike and upper time grid.
+pub fn Surface.total_variance(s:Surface,t:f64,k:f64)->Result<f64,SurfaceError>{
+    if !t.is_finite() || !k.is_finite(){return .Err(.NonFinite)}
+    if t<0.0 || t>s.times[s.times.len()-1] || k<s.strikes[0] || k>s.strikes[s.strikes.len()-1]{return .Err(.OutOfDomain)}
+    let (a,b)=bracket(s.times,t)
+    let va=row_variance(s,a,k)
+    let v=if t<s.times[0]{va*(t/s.times[0])}else if a==b{va}else{
+        let w=(t-s.times[a])/(s.times[b]-s.times[a])
+        va*(1.0-w)+row_variance(s,b,k)*w
+    }
+    if !v.is_finite() || v<0.0{return .Err(.NonFinite)}
+    .Ok(v)
+}
+pub fn Surface.implied_vol(s:Surface,t:f64,k:f64)->Result<f64,SurfaceError>{
+    if t==0.0{return .Err(.OutOfDomain)}
+    let w=match s.total_variance(t,k){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+    let v=w.sqrt()/t.sqrt()
+    if !v.is_finite(){return .Err(.NonFinite)}
+    .Ok(v)
+}
+pub fn Surface.at_strike(s:Surface,t:f64,strike:f64,forward:f64)->Result<f64,SurfaceError>{
+    if !strike.is_finite() || !forward.is_finite() || strike<=0.0 || forward<=0.0{return .Err(.InvalidGrid)}
+    s.implied_vol(t,strike.ln()-forward.ln())
+}
+
+@derive(Copy)
+pub enum GreekModel{Analytic,EuropeanTree(u64),AmericanTree(u64)}
+@derive(Copy)
+pub enum GreekError{InvalidBump,PricingFailure,NonFinite}
+@derive(Copy)
+pub struct Bumps{pub spot:f64,pub years:f64,pub rate:f64,pub volatility:f64}
+
+priv fn evaluate(model:GreekModel,side:bloodfin.pricing.Side,p:bloodfin.pricing.European)->Option<f64>{
+    match model{
+        .Analytic=>bloodfin.pricing.price(side,p),
+        .EuropeanTree(n)=>match bloodfin.derivatives.tree_price(side,p,.European,n){.Ok(v)=>.Some(v.value),.Err(_)=>.None},
+        .AmericanTree(n)=>match bloodfin.derivatives.tree_price(side,p,.American,n){.Ok(v)=>.Some(v.value),.Err(_)=>.None},
+    }
+}
+priv fn valid_bump(x:f64,h:f64,positive:bool)->bool{
+    h.is_finite() && h>0.0 && (x+h).is_finite() && (x-h).is_finite() &&
+    x+h>x && x-h<x && (!positive || x-h>0.0)
+}
+// All bumps are absolute and central. Volatility is sticky; no surface refit.
+pub fn numerical_greeks(model:GreekModel,side:bloodfin.pricing.Side,p:bloodfin.pricing.European,h:Bumps)->Result<bloodfin.pricing.Greeks,GreekError>{
+    if !valid_bump(p.spot,h.spot,true) || !valid_bump(p.years,h.years,true) ||
+        !valid_bump(p.rate,h.rate,false) || !valid_bump(p.volatility,h.volatility,true){return .Err(.InvalidBump)}
+    let .Some(base)=evaluate(model,side,p)else{return .Err(.PricingFailure)}
+    let .Some(su)=evaluate(model,side,bloodfin.pricing.European{spot:p.spot+h.spot,..p})else{return .Err(.PricingFailure)}
+    let .Some(sd)=evaluate(model,side,bloodfin.pricing.European{spot:p.spot-h.spot,..p})else{return .Err(.PricingFailure)}
+    let .Some(tu)=evaluate(model,side,bloodfin.pricing.European{years:p.years+h.years,..p})else{return .Err(.PricingFailure)}
+    let .Some(td)=evaluate(model,side,bloodfin.pricing.European{years:p.years-h.years,..p})else{return .Err(.PricingFailure)}
+    let .Some(ru)=evaluate(model,side,bloodfin.pricing.European{rate:p.rate+h.rate,..p})else{return .Err(.PricingFailure)}
+    let .Some(rd)=evaluate(model,side,bloodfin.pricing.European{rate:p.rate-h.rate,..p})else{return .Err(.PricingFailure)}
+    let .Some(vu)=evaluate(model,side,bloodfin.pricing.European{volatility:p.volatility+h.volatility,..p})else{return .Err(.PricingFailure)}
+    let .Some(vd)=evaluate(model,side,bloodfin.pricing.European{volatility:p.volatility-h.volatility,..p})else{return .Err(.PricingFailure)}
+    let delta=(su-sd)/h.spot/2.0
+    let gamma=((su-base)+(sd-base))/h.spot/h.spot
+    let theta=(td-tu)/h.years/2.0
+    let rho=(ru-rd)/h.rate/2.0
+    let vega=(vu-vd)/h.volatility/2.0
+    if !delta.is_finite() || !gamma.is_finite() || !theta.is_finite() || !rho.is_finite() || !vega.is_finite(){return .Err(.NonFinite)}
+    .Ok(bloodfin.pricing.Greeks{delta,gamma,theta,rho,vega})
+}
+

@@ -1,0 +1,93 @@
+namespace bloodfin.stress
+priv fn near_stress(a:f64,b:f64,tol:f64)->bool{(a-b).abs()<=tol}
+test "two instruments two shocks direct PnL attribution"{
+    let .Ok(d)=bloodfin.linalg.Matrix.from_row_major(2,2,[2.0f64,-1.0,1.0,3.0])else{assert false
+        return}
+    let .Ok(g)=bloodfin.linalg.Matrix.from_row_major(2,2,[0.5f64,0.0,0.0,2.0])else{assert false
+        return}
+    let .Ok(s)=bloodfin.linalg.Matrix.from_row_major(2,2,[1.0f64,2.0,-1.0,-2.0])else{assert false
+        return}
+    let .Ok(r)=scenarios(d,g,[10.0f64,-2.0],s)else{assert false
+        return}
+    let .Ok(x)=r.instrument_pnl.get(0,0)else{assert false
+        return}
+    assert near_stress(x,2.5,1e-12)
+    let .Ok(y)=r.instrument_pnl.get(0,1)else{assert false
+        return}
+    assert near_stress(y,-22.0,1e-12)
+    assert near_stress(r.scenario_pnl[0],-19.5,1e-12)
+    assert near_stress(r.scenario_pnl[1],8.5,1e-12)
+    assert r.worst_index==0 && r.best_index==1
+    let .Ok(t)=r.tail([0.5f64,0.5],0.75)else{assert false
+        return}
+    assert t.var==19.5 && t.expected_shortfall==19.5
+}
+test "zero shocks and shape refusal"{
+    let .Ok(d)=bloodfin.linalg.Matrix.from_row_major(1,2,[1.0f64,2.0])else{assert false
+        return}
+    let .Ok(g)=bloodfin.linalg.Matrix.zeros(1,2)else{assert false
+        return}
+    let .Ok(s)=bloodfin.linalg.Matrix.zeros(3,2)else{assert false
+        return}
+    let .Ok(r)=scenarios(d,g,[10.0f64],s)else{assert false
+        return}
+    assert r.worst_pnl==0.0 && r.best_pnl==0.0
+    assert r.worst_index==0 && r.best_index==0
+    assert scenarios(d,g,[1.0f64,2.0],s) is .Err(.InvalidShape)
+}
+test "factor covariance decomposition including hedge"{
+    let .Ok(d)=bloodfin.linalg.Matrix.from_row_major(2,2,[2.0f64,1.0,1.0,2.0])else{assert false
+        return}
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[4.0f64,1.0,1.0,9.0])else{assert false
+        return}
+    let .Ok(r)=factor_variance(d,[1.0f64,-1.0],c,1e-12)else{assert false
+        return}
+    assert r.exposures[0]==1.0 && r.exposures[1]== -1.0
+    assert r.marginal_variance[0]==3.0 && r.marginal_variance[1]== -8.0
+    assert r.variance_contributions[0]==3.0 && r.variance_contributions[1]==8.0
+    assert r.variance==11.0
+}
+test "negative factor contribution is allowed"{
+    let .Ok(d)=bloodfin.linalg.Matrix.from_row_major(1,2,[1.0f64,-0.1])else{assert false
+        return}
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[4.0f64,1.0,1.0,9.0])else{assert false
+        return}
+    let .Ok(r)=factor_variance(d,[1.0f64],c,1e-12)else{assert false
+        return}
+    assert r.variance_contributions[1]<0.0
+    assert near_stress(r.variance,3.89,1e-12)
+}
+test "invalid covariance rejected"{
+    let .Ok(d)=bloodfin.linalg.Matrix.from_row_major(1,2,[1.0f64,1.0])else{assert false
+        return}
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[1.0f64,2.0,2.0,1.0])else{assert false
+        return}
+    assert factor_variance(d,[1.0f64],c,1e-12) is .Err(.InvalidInput)
+}
+priv fn stress_contract()->bloodfin.pricing.European{
+    bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:0.2}
+}
+priv fn zero_stress()->OptionShock{OptionShock{spot:0.0,volatility:0.0,rate:0.0,dividend:0.0,years:0.0}}
+test "full repricing and small move delta gamma comparison"{
+    let p=stress_contract()
+    let .Ok(r)=option_stress(.Call,p,10.0,OptionShock{spot:0.1,..zero_stress()})else{assert false
+        return}
+    let .Some(g)=r.delta_gamma_pnl else{assert false
+        return}
+    assert r.pnl>0.0
+    assert near_stress(r.pnl,g,1e-5)
+    let .Ok(q)=option_stress(.Call,p,-10.0,OptionShock{spot:0.1,..zero_stress()})else{assert false
+        return}
+    assert near_stress(q.pnl,-r.pnl,1e-12)
+}
+test "time shock at expiry and dividend approximation refusal"{
+    let p=stress_contract()
+    let .Ok(r)=option_stress(.Call,p,1.0,OptionShock{years:-1.0,spot:10.0,..zero_stress()})else{assert false
+        return}
+    assert r.shocked==10.0
+    let .Ok(d)=option_stress(.Call,p,1.0,OptionShock{dividend:0.01,..zero_stress()})else{assert false
+        return}
+    assert d.pnl<0.0 && d.delta_gamma_pnl is .None
+    assert option_stress(.Call,p,1.0,OptionShock{spot:-100.0,..zero_stress()}) is .Err(.PricingFailure)
+}
+

@@ -1,0 +1,102 @@
+namespace bloodfin.stochastic
+
+@derive(Copy)
+pub enum ProcessError{InvalidParameters,InvalidShock,InvalidGrid,NonFinite}
+pub struct Random{
+    priv state:u64,
+    priv spare:Option<f64>,
+}
+pub fn Random.seed(seed:u64)->Random{Random{state:seed,spare:.None}}
+// SplitMix64 state transition and specified integer mixer, written in Blood.
+pub fn Random.next_u64(mut r:Random)->u64{
+    r.state=r.state.wrapping_add(0x9e3779b97f4a7c15u64)
+    let z=r.state
+    z=(z^(z>>30)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    z=(z^(z>>27)).wrapping_mul(0x94d049bb133111ebu64)
+    z^(z>>31)
+}
+// Midpoints of 2^52 equal bins; excludes both zero and one in binary64.
+pub fn Random.uniform_open(mut r:Random)->f64{
+    ((r.next_u64()>>12).to_f64()+0.5)/4503599627370496.0
+}
+// Rejection avoids modulo bias even for bounds near u64::MAX.
+pub fn Random.below(mut r:Random,bound:u64)->Option<u64>{
+    if bound==0{return .None}
+    let cutoff=0u64.wrapping_sub(bound)%bound
+    while true{
+        let x=r.next_u64()
+        if x>=cutoff{return .Some(x%bound)}
+    }
+    .None
+}
+// Box-Muller transform with one cached draw; draws are deterministic by seed
+// and call sequence, but transcendental rounding may differ by platform.
+pub fn Random.normal(mut r:Random)->f64{
+    if r.spare is .Some(v){r.spare=.None
+        return v}
+    let rad=(-2.0*r.uniform_open().ln()).sqrt()
+    let theta=2.0*std.f64.PI*r.uniform_open()
+    r.spare=.Some(rad*theta.sin())
+    rad*theta.cos()
+}
+@derive(Copy)
+pub struct Brownian{pub drift:f64,pub diffusion:f64}
+@derive(Copy)
+pub struct GBM{pub drift:f64,pub volatility:f64}
+@derive(Copy)
+pub struct OU{pub speed:f64,pub mean:f64,pub diffusion:f64}
+priv fn finite(x:f64)->Result<f64,ProcessError>{if x.is_finite(){.Ok(x)}else{.Err(.NonFinite)}}
+priv fn valid_grid(dt:f64,z:f64)->Result<u64,ProcessError>{
+    if !dt.is_finite() || dt<0.0{return .Err(.InvalidGrid)}
+    if !z.is_finite(){return .Err(.InvalidShock)}
+    .Ok(0)
+}
+pub fn Brownian.step(p:Brownian,x:f64,dt:f64,z:f64)->Result<f64,ProcessError>{
+    if !p.drift.is_finite() || !p.diffusion.is_finite() || p.diffusion<0.0 || !x.is_finite(){return .Err(.InvalidParameters)}
+    if valid_grid(dt,z) is .Err(e){return .Err(e)}
+    if dt==0.0{return .Ok(x)}
+    finite(x+p.drift*dt+p.diffusion*dt.sqrt()*z)
+}
+pub fn GBM.step(p:GBM,x:f64,dt:f64,z:f64)->Result<f64,ProcessError>{
+    if !p.drift.is_finite() || !p.volatility.is_finite() || p.volatility<0.0 || !x.is_finite() || x<=0.0{return .Err(.InvalidParameters)}
+    if valid_grid(dt,z) is .Err(e){return .Err(e)}
+    if dt==0.0{return .Ok(x)}
+    let root=p.volatility*dt.sqrt()
+    let exponent=x.ln()+p.drift*dt-0.5*root*root+root*z
+    let v=exponent.exp()
+    if v<=0.0{return .Err(.NonFinite)}
+    finite(v)
+}
+pub fn OU.step(p:OU,x:f64,dt:f64,z:f64)->Result<f64,ProcessError>{
+    if !p.speed.is_finite() || p.speed<0.0 || !p.mean.is_finite() ||
+        !p.diffusion.is_finite() || p.diffusion<0.0 || !x.is_finite(){return .Err(.InvalidParameters)}
+    if valid_grid(dt,z) is .Err(e){return .Err(e)}
+    if dt==0.0{return .Ok(x)}
+    if p.speed==0.0{return finite(x+p.diffusion*dt.sqrt()*z)}
+    let a=p.speed*dt
+    let decay=(-a).exp()
+    let toward=-(-a).expm1()
+    let mean=x*decay+p.mean*toward
+    let variance_time=if a==0.0{dt}else if a.is_finite() && a<0.01{dt*(-(-2.0*a).expm1()/(2.0*a))}else{(-(-2.0*a).expm1()/p.speed)*0.5}
+    finite(mean+p.diffusion*variance_time.sqrt()*z)
+}
+pub fn correlated_pair(z1:f64,z2:f64,rho:f64)->Result<(f64,f64),ProcessError>{
+    if !z1.is_finite() || !z2.is_finite(){return .Err(.InvalidShock)}
+    if !rho.is_finite() || rho< -1.0 || rho>1.0{return .Err(.InvalidParameters)}
+    let y=rho*z1+((1.0-rho)*(1.0+rho)).sqrt()*z2
+    if !y.is_finite(){return .Err(.NonFinite)}
+    .Ok((z1,y))
+}
+// Caller-provided shocks allow exact replay and antithetic simulation.
+pub fn gbm_path(p:GBM,initial:f64,dt:f64,shocks:[f64])->Result<Vec<f64>,ProcessError>{
+    if shocks.len()>1000000{return .Err(.InvalidGrid)}
+    let x=match p.step(initial,0.0,0.0){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+    if !dt.is_finite() || dt<0.0{return .Err(.InvalidGrid)}
+    let path=Vec.new<f64>()
+    path.push(x)
+    for z in shocks{
+        x=match p.step(x,dt,z){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+        path.push(x)
+    }
+    .Ok(path)
+}

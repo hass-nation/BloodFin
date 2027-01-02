@@ -1,0 +1,91 @@
+namespace bloodfin.montecarlo
+
+priv fn contract_mc()->bloodfin.pricing.European{
+    bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:0.2}
+}
+priv fn plain_mc()->Config{Config{seed:9917,observations:5000,steps:1,pilot:0,method:.Plain}}
+test "European Monte Carlo agrees with BSM within sampled confidence scale"{
+    let p=contract_mc()
+    let .Ok(r)=price(.Call,p,.European,plain_mc())else{assert false
+        return}
+    let exact=bloodfin.pricing.price(.Call,p)??-1.0
+    assert (r.price-exact).abs()<4.0*r.standard_error
+    assert r.standard_error>0.0
+    assert r.price==r.raw_price
+    assert r.standard_error==r.raw_standard_error
+    assert r.simulated_paths==5000 && r.pilot_paths==0
+    assert r.ci_low<r.price && r.ci_high>r.price
+}
+test "same seed same price and uncertainty"{
+    let c=Config{observations:100,..plain_mc()}
+    let .Ok(a)=price(.Put,contract_mc(),.European,c)else{assert false
+        return}
+    let .Ok(b)=price(.Put,contract_mc(),.European,c)else{assert false
+        return}
+    assert a.price==b.price && a.standard_error==b.standard_error
+}
+test "antithetic observes pair averages and reduces fixed-seed SE"{
+    let p=contract_mc()
+    let .Ok(a)=price(.Call,p,.European,plain_mc())else{assert false
+        return}
+    let .Ok(b)=price(.Call,p,.European,Config{method:.Antithetic,..plain_mc()})else{assert false
+        return}
+    assert b.observations==a.observations && b.simulated_paths==2*a.simulated_paths
+    assert b.standard_error<a.standard_error
+    let exact=bloodfin.pricing.price(.Call,p)??-1.0
+    assert (b.price-exact).abs()<4.0*b.standard_error
+}
+test "control variate independent pilot and corrected estimator"{
+    let p=contract_mc()
+    let .Ok(r)=price(.Call,p,.European,Config{method:.Control,pilot:1000,..plain_mc()})else{assert false
+        return}
+    assert r.beta>0.0 && r.beta<1.0
+    assert r.pilot_paths==1000 && r.simulated_paths==5000
+    assert r.standard_error<r.raw_standard_error
+    let exact=bloodfin.pricing.price(.Call,p)??-1.0
+    assert (r.price-exact).abs()<4.0*r.standard_error
+}
+test "combined control and antithetic accounting"{
+    let .Ok(r)=price(.Put,contract_mc(),.European,Config{method:.AntitheticControl,pilot:1000,..plain_mc()})else{assert false
+        return}
+    assert r.simulated_paths==10000 && r.pilot_paths==2000
+    assert r.standard_error<r.raw_standard_error
+    let exact=bloodfin.pricing.price(.Put,contract_mc())??-1.0
+    assert (r.price-exact).abs()<4.0*r.standard_error
+}
+test "zero volatility and expiry exact no sampling uncertainty"{
+    let p=bloodfin.pricing.European{volatility:0.0,..contract_mc()}
+    let .Ok(r)=price(.Call,p,.European,Config{observations:16,method:.Control,pilot:10,..plain_mc()})else{assert false
+        return}
+    assert r.standard_error==0.0 && r.pilot_paths==0 && r.beta==0.0
+    assert (r.price-(bloodfin.pricing.price(.Call,p)??-1.0)).abs()<1e-11
+    let e=bloodfin.pricing.European{years:0.0,spot:105.0,..contract_mc()}
+    let .Ok(x)=price(.Call,e,.European,Config{observations:8,..plain_mc()})else{assert false
+        return}
+    assert x.price==5.0 && x.standard_error==0.0
+}
+test "Asian deterministic average of discrete dates excludes initial spot"{
+    let p=bloodfin.pricing.European{volatility:0.0,strike:95.0,..contract_mc()}
+    let .Ok(r)=price(.Call,p,.ArithmeticAsian,Config{steps:4,observations:8,..plain_mc()})else{assert false
+        return}
+    let sum=0.0
+    for i in 1..=4{sum=sum+100.0*(0.03*i.to_f64()/4.0).exp()}
+    let expected=(-0.05f64).exp()*(sum/4.0-95.0)
+    assert (r.price-expected).abs()<1e-10
+    assert r.standard_error==0.0
+}
+test "one Asian observation date equals terminal European"{
+    let c=Config{observations:80,steps:1,..plain_mc()}
+    let .Ok(a)=price(.Call,contract_mc(),.European,c)else{assert false
+        return}
+    let .Ok(b)=price(.Call,contract_mc(),.ArithmeticAsian,c)else{assert false
+        return}
+    assert a.price==b.price && a.standard_error==b.standard_error
+}
+test "configuration and contract errors"{
+    assert price(.Call,contract_mc(),.European,Config{observations:1,..plain_mc()}) is .Err(.InvalidConfig)
+    assert price(.Call,contract_mc(),.European,Config{method:.Control,..plain_mc()}) is .Err(.InvalidConfig)
+    assert price(.Call,contract_mc(),.European,Config{pilot:100,..plain_mc()}) is .Err(.InvalidConfig)
+    assert price(.Call,contract_mc(),.ArithmeticAsian,Config{steps:10000,observations:1000000,..plain_mc()}) is .Err(.InvalidConfig)
+    assert price(.Call,bloodfin.pricing.European{spot:-1.0,..contract_mc()},.European,plain_mc()) is .Err(.InvalidContract)
+}

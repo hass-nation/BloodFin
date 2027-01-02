@@ -1,0 +1,121 @@
+namespace bloodfin.instruments
+
+@derive(Copy)
+pub enum InstrumentError{InvalidInput,InvalidSchedule,CurveFailure,NonFinite}
+@derive(Copy)
+pub enum SwapDirection{PayFixed,ReceiveFixed}
+@derive(Copy)
+pub struct SwapReport{pub pv:f64,pub fixed_pv:f64,pub floating_pv:f64,pub annuity:f64,pub par_rate:f64,pub fixed_dv01:f64}
+@derive(Copy)
+pub struct SwapTerms{pub notional:f64,pub fixed_rate:f64,pub spread:f64,pub direction:SwapDirection}
+
+// Only prospective, contiguous schedules: no historical fixings or accrual settlement.
+priv fn schedule_valid(s:[bloodfin.time.CouponPeriod],asof:bloodfin.time.Date)->bool{
+    if s.len()==0{return false}
+    for i in 0..s.len(){
+        let p=s[i]
+        if p.start.ordinal()<asof.ordinal() || p.end.ordinal()<=p.start.ordinal() ||
+            p.payment.ordinal()<p.start.ordinal() || p.payment.ordinal()<=asof.ordinal() ||
+            !p.accrual.is_finite() || p.accrual<=0.0{return false}
+        if i>0 && (p.start.ordinal()!=s[i-1].end.ordinal() || p.payment.ordinal()<=s[i-1].payment.ordinal()){return false}
+    }
+    true
+}
+// Receive-floating/pay-fixed sign convention; projection ratios are divided by
+// contractual accrual, not the day count used internally by the curve.
+pub fn interest_rate_swap(discount:bloodfin.curves.Curve,projection:bloodfin.curves.Curve,fixed:[bloodfin.time.CouponPeriod],floating:[bloodfin.time.CouponPeriod],terms:SwapTerms,policy:bloodfin.curves.Extrapolation)->Result<SwapReport,InstrumentError>{
+    if !terms.notional.is_finite() || terms.notional<=0.0 || !terms.fixed_rate.is_finite() || !terms.spread.is_finite(){return .Err(.InvalidInput)}
+    let asof=discount.as_of()
+    if asof.ordinal()!=projection.as_of().ordinal(){return .Err(.InvalidInput)}
+    if !schedule_valid(fixed,asof) || !schedule_valid(floating,asof){return .Err(.InvalidSchedule)}
+    if fixed[0].start.ordinal()!=floating[0].start.ordinal() ||
+        fixed[fixed.len()-1].end.ordinal()!=floating[floating.len()-1].end.ordinal(){return .Err(.InvalidSchedule)}
+    let af=bloodfin.numerics.Sum.new()
+    let fl=bloodfin.numerics.Sum.new()
+    for p in fixed{
+        let .Ok(d)=discount.discount(p.payment,policy)else{return .Err(.CurveFailure)}
+        if !af.add(p.accrual*d){return .Err(.NonFinite)}
+    }
+    for p in floating{
+        let .Ok(a)=projection.discount(p.start,policy)else{return .Err(.CurveFailure)}
+        let .Ok(b)=projection.discount(p.end,policy)else{return .Err(.CurveFailure)}
+        let .Ok(d)=discount.discount(p.payment,policy)else{return .Err(.CurveFailure)}
+        let accrual_return=(a.ln()-b.ln()).expm1()
+        if !fl.add(d*(accrual_return+terms.spread*p.accrual)){return .Err(.NonFinite)}
+    }
+    let .Ok(annuity)=af.value()else{return .Err(.NonFinite)}
+    let .Ok(floating_per_unit)=fl.value()else{return .Err(.NonFinite)}
+    if annuity<=0.0 || !annuity.is_finite() || !floating_per_unit.is_finite(){return .Err(.NonFinite)}
+    let par_rate=floating_per_unit/annuity
+    let fixed_pv=terms.notional*(terms.fixed_rate*annuity)
+    let floating_pv=terms.notional*floating_per_unit
+    let sign=if terms.direction is .PayFixed{1.0}else{-1.0}
+    let pv=sign*(floating_pv-fixed_pv)
+    let fixed_dv01=-sign*terms.notional*annuity*0.0001
+    if !par_rate.is_finite() || !fixed_pv.is_finite() || !floating_pv.is_finite() || !pv.is_finite() || !fixed_dv01.is_finite(){return .Err(.NonFinite)}
+    .Ok(SwapReport{pv,fixed_pv,floating_pv,annuity,par_rate,fixed_dv01})
+}
+
+@derive(Copy)
+pub enum Position{Long,Short}
+priv fn direction(p:Position)->f64{if p is .Long{1.0}else{-1.0}}
+@derive(Copy)
+pub struct ForwardReport{pub fair_delivery:f64,pub prepaid:f64,pub pv:f64}
+
+// Continuous yield represented by a positive dividend discount factor.
+// Values are per quantity of underlying, no daily margin or credit adjustment.
+pub fn asset_forward(spot:f64,funding_df:f64,dividend_df:f64,delivery:f64,quantity:f64,position:Position)->Result<ForwardReport,InstrumentError>{
+    if !spot.is_finite() || spot<=0.0 || !funding_df.is_finite() || funding_df<=0.0 ||
+        !dividend_df.is_finite() || dividend_df<=0.0 || !delivery.is_finite() || delivery<0.0 ||
+        !quantity.is_finite() || quantity<=0.0{return .Err(.InvalidInput)}
+    let prepaid=spot*dividend_df
+    let fair_delivery=prepaid/funding_df
+    let pv=direction(position)*quantity*(prepaid-delivery*funding_df)
+    if !fair_delivery.is_finite() || !prepaid.is_finite() || prepaid<=0.0 || !pv.is_finite(){return .Err(.NonFinite)}
+    .Ok(ForwardReport{fair_delivery,prepaid,pv})
+}
+pub fn asset_forward_curves(spot:f64,funding:bloodfin.curves.Curve,dividends:bloodfin.curves.Curve,maturity:bloodfin.time.Date,delivery:f64,quantity:f64,position:Position,policy:bloodfin.curves.Extrapolation)->Result<ForwardReport,InstrumentError>{
+    if funding.as_of().ordinal()!=dividends.as_of().ordinal(){return .Err(.InvalidInput)}
+    let .Ok(df)=funding.discount(maturity,policy)else{return .Err(.CurveFailure)}
+    let .Ok(dq)=dividends.discount(maturity,policy)else{return .Err(.CurveFailure)}
+    asset_forward(spot,df,dq,delivery,quantity,position)
+}
+
+@derive(Copy)
+pub struct FRAReport{pub forward_rate:f64,pub end_pv:f64,pub fixing_cash:f64}
+// Prospective FRA: end-date projected payoff discounted on funding curve;
+// also report the standard fixing-date hypothetical cash settlement at projected fixing.
+pub fn fra(notional:f64,strike:f64,accrual:f64,projection_start:f64,projection_end:f64,discount_end:f64,position:Position)->Result<FRAReport,InstrumentError>{
+    if !notional.is_finite() || notional<=0.0 || !strike.is_finite() || !accrual.is_finite() || accrual<=0.0 ||
+        !projection_start.is_finite() || projection_start<=0.0 || !projection_end.is_finite() || projection_end<=0.0 ||
+        !discount_end.is_finite() || discount_end<=0.0{return .Err(.InvalidInput)}
+    let ret=(projection_start.ln()-projection_end.ln()).expm1()
+    let forward_rate=ret/accrual
+    let payout=direction(position)*notional*(ret-strike*accrual)
+    let end_pv=payout*discount_end
+    let fixing_cash=payout/(1.0+ret)
+    if !forward_rate.is_finite() || !end_pv.is_finite() || !fixing_cash.is_finite(){return .Err(.NonFinite)}
+    .Ok(FRAReport{forward_rate,end_pv,fixing_cash})
+}
+
+@derive(Copy)
+pub struct FuturesReport{pub variation:f64,pub cumulative:f64,pub final_settlement:f64}
+// Arithmetic daily variation margin; original quote then chronological settlements.
+// Negative quotes allowed. No initial margin, interest, or stochastic convexity.
+pub fn futures_margin(initial_quote:f64,settlements:[f64],multiplier:f64,contracts:u64,position:Position)->Result<FuturesReport,InstrumentError>{
+    if !initial_quote.is_finite() || settlements.len()==0 || !multiplier.is_finite() || multiplier<=0.0 || contracts==0 || contracts>9007199254740992{return .Err(.InvalidInput)}
+    let scale=direction(position)*multiplier*contracts.to_f64()
+    if !scale.is_finite(){return .Err(.NonFinite)}
+    let total=bloodfin.numerics.Sum.new()
+    let prev=initial_quote
+    let margin=0.0
+    for quote in settlements{
+        if !quote.is_finite(){return .Err(.InvalidInput)}
+        margin=scale*(quote-prev)
+        if !total.add(margin){return .Err(.NonFinite)}
+        prev=quote
+    }
+    let .Ok(cumulative)=total.value()else{return .Err(.NonFinite)}
+    .Ok(FuturesReport{variation:margin,cumulative,final_settlement:prev})
+}
+

@@ -1,0 +1,163 @@
+namespace bloodfin.fixedincome
+
+@derive(Copy)
+pub enum BondError{InvalidTerms,InvalidSettlement,InvalidYield,InvalidPrice,InvalidBracket,ScheduleFailure,NonFinite,NoFutureFlows,NonConvergence}
+
+@derive(Copy)
+pub struct BondTerms{
+    pub face:f64,
+    pub annual_coupon:f64,
+    pub issue:bloodfin.time.Date,
+    pub maturity:bloodfin.time.Date,
+    pub frequency:u64,
+    pub day_count:bloodfin.time.DayCount,
+    pub stub:bloodfin.time.StubPolicy,
+    pub preserve_eom:bool,
+    pub convention:bloodfin.time.BusinessConvention,
+}
+
+@derive(Copy)
+pub struct Cashflow{
+    pub payment:bloodfin.time.Date,
+    pub amount:f64,
+}
+@derive(Copy)
+pub struct BondMetrics{
+    pub dirty:f64,
+    pub clean:f64,
+    pub accrued:f64,
+    pub macaulay:f64,
+    pub modified:f64,
+    pub convexity:f64,
+}
+pub struct Bond{
+    priv terms:BondTerms,
+    priv periods:Vec<bloodfin.time.CouponPeriod>,
+    priv flows:Vec<Cashflow>,
+}
+pub fn Bond.terms(b:Bond)->BondTerms{b.terms}
+pub fn Bond.cashflows(b:Bond)->Vec<Cashflow>{b.flows.clone()}
+pub fn Bond.periods(b:Bond)->Vec<bloodfin.time.CouponPeriod>{b.periods.clone()}
+
+pub fn fixed_rate(terms:BondTerms,c:bloodfin.time.Calendar)->Result<Bond,BondError>{
+    if !terms.face.is_finite() || terms.face<=0.0 || !terms.annual_coupon.is_finite() || terms.annual_coupon<0.0 ||
+       terms.frequency==0 || terms.frequency>12 || 12%terms.frequency!=0 ||
+       terms.issue.ordinal()>=terms.maturity.ordinal(){return .Err(.InvalidTerms)}
+    let config=bloodfin.time.ScheduleConfig{tenor_months:12/terms.frequency,preserve_eom:terms.preserve_eom,
+        stub:terms.stub,adjustment:terms.convention,day_count:terms.day_count}
+    let .Ok(periods)=bloodfin.time.coupon_schedule(terms.issue,terms.maturity,c,config) else{return .Err(.ScheduleFailure)}
+    let flows=Vec.with_capacity<Cashflow>(periods.len())
+    for i in 0..periods.len(){
+        let p=periods[i]
+        let coupon=terms.face*terms.annual_coupon*p.accrual
+        let amount=if i==periods.len()-1{coupon+terms.face}else{coupon}
+        if !amount.is_finite() || amount<0.0{return .Err(.NonFinite)}
+        flows.push(Cashflow{payment:p.payment,amount})
+    }
+    .Ok(Bond{terms,periods,flows})
+}
+
+priv fn valid_settlement(b:Bond,s:bloodfin.time.Date)->bool{
+    s.ordinal()>=b.terms.issue.ordinal() && s.ordinal()<b.terms.maturity.ordinal()
+}
+
+// Accrued interest on unadjusted schedule, coupon = face*rate*year_fraction.
+// Exclude coupons already paid on/before settlement; if following-adjusted
+// payment is pending after accrual end, that coupon is fully accrued.
+pub fn Bond.accrued(b:Bond,s:bloodfin.time.Date)->Result<f64,BondError>{
+    if !valid_settlement(b,s){return .Err(.InvalidSettlement)}
+    let accrued=bloodfin.numerics.Sum.new()
+    for p in b.periods{
+        if s.ordinal()>p.start.ordinal() && s.ordinal()<p.payment.ordinal(){
+            let cutoff=if s.ordinal()<p.end.ordinal(){s}else{p.end}
+            let frac=bloodfin.time.year_fraction(p.start,cutoff,b.terms.day_count)
+            let amount=b.terms.face*b.terms.annual_coupon*frac
+            if !accrued.add(amount){return .Err(.NonFinite)}
+        }
+    }
+    match accrued.value(){.Ok(v)=>.Ok(v),.Err(_)=>.Err(.NonFinite)}
+}
+
+// Nominal annual yield with f compounding periods. Use log1p for small rates.
+priv fn yield_log(y:f64,f:u64)->Option<f64>{
+    if !y.is_finite() || f==0{return .None}
+    let rate=y/f.to_f64()
+    if rate<=-1.0{return .None}
+    let v=rate.log1p()
+    if !v.is_finite(){return .None}
+    .Some(v)
+}
+pub fn discount_factor(y:f64,frequency:u64,t:f64)->Result<f64,BondError>{
+    if !t.is_finite() || t<0.0{return .Err(.InvalidTerms)}
+    let .Some(logbase)=yield_log(y,frequency)else{return .Err(.InvalidYield)}
+    let d=(-frequency.to_f64()*t*logbase).exp()
+    if !d.is_finite() || d<=0.0{return .Err(.NonFinite)}
+    .Ok(d)
+}
+
+pub fn Bond.metrics(b:Bond,settle:bloodfin.time.Date,y:f64)->Result<BondMetrics,BondError>{
+    if !valid_settlement(b,settle){return .Err(.InvalidSettlement)}
+    let f=b.terms.frequency
+    let .Some(_)=yield_log(y,f)else{return .Err(.InvalidYield)}
+    let base=1.0+y/f.to_f64()
+    let pv=bloodfin.numerics.Sum.new()
+    let duration=bloodfin.numerics.Sum.new()
+    let convex=bloodfin.numerics.Sum.new()
+    let future:u64=0
+    for cf in b.flows{
+        if cf.payment.ordinal()>settle.ordinal(){
+            future+=1
+            let t=bloodfin.time.year_fraction(settle,cf.payment,b.terms.day_count)
+            let .Ok(df)=discount_factor(y,f,t)else{return .Err(.NonFinite)}
+            let amount=cf.amount*df
+            if !pv.add(amount)||!duration.add(amount*t)||!convex.add(amount*t*(t+1.0/f.to_f64())){
+                return .Err(.NonFinite)
+            }
+        }
+    }
+    if future==0{return .Err(.NoFutureFlows)}
+    let .Ok(dirty)=pv.value()else{return .Err(.NonFinite)}
+    let .Ok(d)=duration.value()else{return .Err(.NonFinite)}
+    let .Ok(cv)=convex.value()else{return .Err(.NonFinite)}
+    let .Ok(accrued)=b.accrued(settle)else{return .Err(.NonFinite)}
+    if dirty<=0.0{return .Err(.NonFinite)}
+    let mac=d/dirty
+    let moddur=mac/base
+    let conv=cv/dirty/base/base
+    let clean=dirty-accrued
+    if !mac.is_finite()||!moddur.is_finite()||!conv.is_finite()||!clean.is_finite(){return .Err(.NonFinite)}
+    .Ok(BondMetrics{dirty,clean,accrued,macaulay:mac,modified:moddur,convexity:conv})
+}
+
+@derive(Copy)
+pub struct YieldReport{pub yield_value:f64,pub price_residual:f64,pub iterations:u64,pub evaluations:u64}
+
+// Monotone decreasing dirty price for positive future flows and valid
+// compounding domain. Caller chooses explicit bracket and price tolerance.
+pub fn Bond.yield_from_dirty(b:Bond,s:bloodfin.time.Date,target:f64,lo:f64,hi:f64,tol:f64)->Result<YieldReport,BondError>{
+    if !valid_settlement(b,s){return .Err(.InvalidSettlement)}
+    if !target.is_finite()||target<=0.0||!tol.is_finite()||tol<=0.0{return .Err(.InvalidPrice)}
+    if !lo.is_finite()||!hi.is_finite()||lo>=hi||lo<= -b.terms.frequency.to_f64(){return .Err(.InvalidBracket)}
+    let identifiable=false
+    for cf in b.flows{
+        if cf.amount>0.0 && cf.payment.ordinal()>s.ordinal() && bloodfin.time.year_fraction(s,cf.payment,b.terms.day_count)>0.0{identifiable=true}
+    }
+    if !identifiable{return .Err(.NonConvergence)}
+    let cfg=bloodfin.numerics.RootConfig{x_tol:0.0,f_tol:tol,max_iter:256,method:.Bisection}
+    let r=bloodfin.numerics.bracketed(lo,hi,cfg){y=>
+        match b.metrics(s,y){.Ok(v)=>Option.Some(v.dirty-target),.Err(_)=>Option.None}
+    }
+    match r{
+        .Err(.Unbracketed)=>.Err(.InvalidBracket),
+        .Err(_)=>.Err(.NonFinite),
+        .Ok(v)=>{
+            if !v.residual_met(){return .Err(.NonConvergence)}
+            .Ok(YieldReport{yield_value:v.root,price_residual:v.residual,iterations:v.iterations,evaluations:v.evaluations})
+        },
+    }
+}
+
+pub fn Bond.yield_from_clean(b:Bond,s:bloodfin.time.Date,target:f64,lo:f64,hi:f64,tol:f64)->Result<YieldReport,BondError>{
+    if !target.is_finite(){return .Err(.InvalidPrice)}
+    match b.accrued(s){.Err(e)=>.Err(e),.Ok(a)=>b.yield_from_dirty(s,target+a,lo,hi,tol)}
+}

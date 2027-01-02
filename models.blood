@@ -1,0 +1,161 @@
+namespace bloodfin.models
+
+@derive(Copy)
+pub enum ModelError{InvalidParameters,InvalidState,InvalidTime,InvalidShock,NonFinite}
+@derive(Copy)
+pub struct Vasicek{pub speed:f64,pub level:f64,pub volatility:f64}
+@derive(Copy)
+pub struct CIR{pub speed:f64,pub level:f64,pub volatility:f64}
+@derive(Copy)
+pub struct Heston{pub rate:f64,pub dividend:f64,pub speed:f64,pub level:f64,pub vol_of_variance:f64,pub rho:f64}
+@derive(Copy)
+pub struct HestonState{pub spot:f64,pub variance:f64}
+@derive(Copy)
+pub struct CIRStep{pub variance:f64,pub clipped:bool}
+@derive(Copy)
+pub struct HestonStep{pub state:HestonState,pub clipped:bool}
+
+priv fn valid_common(k:f64,theta:f64,sigma:f64)->bool{
+    k.is_finite() && k>=0.0 && theta.is_finite() && sigma.is_finite() && sigma>=0.0
+}
+priv fn valid_cir(p:CIR)->bool{valid_common(p.speed,p.level,p.volatility) && p.level>=0.0}
+pub fn Vasicek.step(p:Vasicek,r:f64,dt:f64,z:f64)->Result<f64,ModelError>{
+    if !valid_common(p.speed,p.level,p.volatility){return .Err(.InvalidParameters)}
+    if !r.is_finite(){return .Err(.InvalidState)}
+    if !dt.is_finite() || dt<0.0{return .Err(.InvalidTime)}
+    if !z.is_finite(){return .Err(.InvalidShock)}
+    match (bloodfin.stochastic.OU{speed:p.speed,mean:p.level,diffusion:p.volatility}).step(r,dt,z){.Ok(v)=>.Ok(v),.Err(_)=>.Err(.NonFinite)}
+}
+// Affine risk-neutral Vasicek bond value. Small kT series avoid cancellation
+// in the variance of the integral of the short rate.
+pub fn Vasicek.zero_price(p:Vasicek,r:f64,t:f64)->Result<f64,ModelError>{
+    if !valid_common(p.speed,p.level,p.volatility){return .Err(.InvalidParameters)}
+    if !r.is_finite(){return .Err(.InvalidState)}
+    if !t.is_finite() || t<0.0{return .Err(.InvalidTime)}
+    if t==0.0{return .Ok(1.0)}
+    let a=p.speed*t
+    let b=if a==0.0{t}else{t*(-(-a).expm1()/a)}
+    let x=if a<0.01{
+        // Integral_0^1 ((1-exp(-a*u))/a)^2 du via its Taylor polynomial.
+        1.0/3.0+a*(-1.0/4.0+a*(7.0/60.0+a*(-1.0/24.0+a*(31.0/2520.0))))
+    }else{
+        (1.0-2.0*(-(-a).expm1()/a)+(-(-2.0*a).expm1()/(2.0*a)))/a/a
+    }
+    let avg=r*b+p.level*(t-b)
+    let sigma_t=p.volatility*t.sqrt()*t
+    let logp=-avg+0.5*sigma_t*sigma_t*x
+    let price=logp.exp()
+    if !price.is_finite() || price<=0.0{return .Err(.NonFinite)}
+    .Ok(price)
+}
+// Full-truncation-with-projection Euler: uses nonnegative current state,
+// then projects the next state onto zero. This is NOT an exact CIR draw.
+pub fn CIR.projected_step(p:CIR,v:f64,dt:f64,z:f64)->Result<CIRStep,ModelError>{
+    if !valid_cir(p){return .Err(.InvalidParameters)}
+    if !v.is_finite() || v<0.0{return .Err(.InvalidState)}
+    if !dt.is_finite() || dt<0.0{return .Err(.InvalidTime)}
+    if !z.is_finite(){return .Err(.InvalidShock)}
+    if dt==0.0{return .Ok(CIRStep{variance:v,clipped:false})}
+    let next=v+p.speed*(p.level-v)*dt+p.volatility*v.sqrt()*dt.sqrt()*z
+    if !next.is_finite(){return .Err(.NonFinite)}
+    .Ok(CIRStep{variance:next.max(0.0),clipped:next<0.0})
+}
+pub fn CIR.feller(p:CIR)->Result<bool,ModelError>{
+    if !valid_cir(p){return .Err(.InvalidParameters)}
+    let lhs=2.0*p.speed*p.level
+    let rhs=p.volatility*p.volatility
+    if !lhs.is_finite() || !rhs.is_finite(){return .Err(.NonFinite)}
+    .Ok(lhs>=rhs)
+}
+// Exact conditional first moment, including k=0.
+pub fn CIR.conditional_mean(p:CIR,r:f64,t:f64)->Result<f64,ModelError>{
+    if !valid_cir(p){return .Err(.InvalidParameters)}
+    if !r.is_finite() || r<0.0{return .Err(.InvalidState)}
+    if !t.is_finite() || t<0.0{return .Err(.InvalidTime)}
+    let a=p.speed*t
+    let m=r*(-a).exp()+p.level*(-(-a).expm1())
+    if !m.is_finite(){return .Err(.NonFinite)}
+    .Ok(m)
+}
+// Heston log-step uses current variance, and projected Euler for next variance.
+// Independent shocks supplied; variance shock has correlation rho with equity.
+pub fn Heston.step(p:Heston,s:HestonState,dt:f64,z_spot:f64,z_independent:f64)->Result<HestonStep,ModelError>{
+    if !valid_cir(CIR{speed:p.speed,level:p.level,volatility:p.vol_of_variance}) || !p.rate.is_finite() || !p.dividend.is_finite() || !p.rho.is_finite() || p.rho< -1.0 || p.rho>1.0{return .Err(.InvalidParameters)}
+    if !s.spot.is_finite() || s.spot<=0.0 || !s.variance.is_finite() || s.variance<0.0{return .Err(.InvalidState)}
+    if !dt.is_finite() || dt<0.0{return .Err(.InvalidTime)}
+    if !z_spot.is_finite() || !z_independent.is_finite(){return .Err(.InvalidShock)}
+    let .Ok((_,zv))=bloodfin.stochastic.correlated_pair(z_spot,z_independent,p.rho)else{return .Err(.NonFinite)}
+    let .Ok(v)=CIR{speed:p.speed,level:p.level,volatility:p.vol_of_variance}.projected_step(s.variance,dt,zv)else{return .Err(.NonFinite)}
+    let .Ok(spot)=bloodfin.stochastic.GBM{drift:p.rate-p.dividend,volatility:s.variance.sqrt()}.step(s.spot,dt,z_spot)else{return .Err(.NonFinite)}
+    .Ok(HestonStep{state:HestonState{spot,variance:v.variance},clipped:v.clipped})
+}
+
+// Exact CIR conditional variance (not a promise of exact simulated paths).
+pub fn CIR.conditional_variance(p:CIR,r:f64,t:f64)->Result<f64,ModelError>{
+    if !valid_cir(p){return .Err(.InvalidParameters)}
+    if !r.is_finite() || r<0.0{return .Err(.InvalidState)}
+    if !t.is_finite() || t<0.0{return .Err(.InvalidTime)}
+    let a=p.speed*t
+    let decay=(-a).exp()
+    let w=if a==0.0{t}else if a<0.01{t*(-(-a).expm1()/a)}else{-(-a).expm1()/p.speed}
+    let variance=p.volatility*p.volatility*w*(r*decay+0.5*p.level*(-(-a).expm1()))
+    if !variance.is_finite() || variance<0.0{return .Err(.NonFinite)}
+    .Ok(variance)
+}
+// Risk-neutral CIR affine zero-coupon bond. Exponentials only of nonpositive
+// arguments; logarithmic form avoids overflow in long maturity prefactors.
+pub fn CIR.zero_price(p:CIR,r:f64,t:f64)->Result<f64,ModelError>{
+    if !valid_cir(p){return .Err(.InvalidParameters)}
+    if !r.is_finite() || r<0.0{return .Err(.InvalidState)}
+    if !t.is_finite() || t<0.0{return .Err(.InvalidTime)}
+    if t==0.0{return .Ok(1.0)}
+    if p.volatility==0.0{
+        let a=p.speed*t
+        let b=if a==0.0{t}else if a<0.01{t*(-(-a).expm1()/a)}else{-(-a).expm1()/p.speed}
+        let v=(-(r*b+p.level*(t-b))).exp()
+        if !v.is_finite() || v<=0.0{return .Err(.NonFinite)}
+        return .Ok(v)
+    }
+    let sigma2=p.volatility*p.volatility
+    let gamma=(p.speed*p.speed+2.0*sigma2).sqrt()
+    if !gamma.is_finite() || gamma<=0.0 || sigma2<=0.0{return .Err(.NonFinite)}
+    let u=-(-gamma*t).expm1()
+    // denominator scaled by 2 gamma; ratio of (k-gamma) / (2 gamma)
+    // uses the rationalised gamma-k to avoid subtractive cancellation.
+    let diff=2.0*sigma2/(gamma+p.speed)
+    let q=(diff/(2.0*gamma))*u
+    let den=1.0-q
+    let b=(u/gamma)/den
+    // log(A) = (2*k*theta/sigma�)*[-(gamma-k)*t/2 - log(1-q)].
+    let loga=(2.0*p.speed*p.level/sigma2)*(-0.5*diff*t-(-q).log1p())
+    let v=(loga-b*r).exp()
+    if !v.is_finite() || v<=0.0 || v>1.0+1e-12{return .Err(.NonFinite)}
+    .Ok(v.min(1.0))
+}
+
+@derive(Copy)
+pub struct HestonReport{pub price:f64,pub standard_error:f64,pub paths:u64,pub steps:u64,pub clipped_steps:u64}
+pub fn Heston.european_mc(p:Heston,initial:HestonState,strike:f64,years:f64,side:bloodfin.pricing.Side,paths:u64,steps:u64,seed:u64)->Result<HestonReport,ModelError>{
+    if !strike.is_finite() || strike<=0.0{return .Err(.InvalidParameters)}
+    if !years.is_finite() || years<0.0 || paths<2 || paths>1000000 || steps==0 || steps>10000 || paths*steps>100000000{return .Err(.InvalidTime)}
+    if p.step(initial,0.0,0.0,0.0) is .Err(e){return .Err(e)}
+    let discount=(-p.rate*years).exp()
+    if !discount.is_finite() || discount<=0.0{return .Err(.NonFinite)}
+    let rng=bloodfin.stochastic.Random.seed(seed)
+    let m=bloodfin.stats.RunningMoments.new()
+    let clipped_steps:u64=0
+    for i in 0..paths{
+        let state=initial
+        for j in 0..steps{
+            let .Ok(r)=p.step(state,years/steps.to_f64(),rng.normal(),rng.normal())else{return .Err(.NonFinite)}
+            state=r.state
+            if r.clipped{clipped_steps+=1}
+        }
+        let payoff=match side{.Call=>(state.spot-strike).max(0.0),.Put=>(strike-state.spot).max(0.0)}
+        if m.push(discount*payoff) is .Err(_){return .Err(.NonFinite)}
+    }
+    let .Ok(s)=m.summary()else{return .Err(.NonFinite)}
+    let .Some(v)=s.sample_variance else{return .Err(.NonFinite)}
+    .Ok(HestonReport{price:s.mean,standard_error:(v/paths.to_f64()).sqrt(),paths,steps,clipped_steps})
+}
+

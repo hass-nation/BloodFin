@@ -1,0 +1,233 @@
+namespace bloodfin.linalg
+
+pub struct LuFactor {
+    priv packed: Matrix,
+    priv perm: Vec<u64>,
+    priv odd: bool,
+}
+pub struct CholeskyFactor { priv lower: Matrix }
+pub struct QrFactor { priv q: Matrix, priv r: Matrix }
+
+priv fn matrix_scale(a: Matrix) -> f64 {
+    let s = 0.0
+    for x in a.data { s = s.max(x.abs()) }
+    s
+}
+priv fn valid_tol(tol: f64) -> bool { tol.is_finite() && tol >= 0.0 && tol < 1.0 }
+priv fn valid_pivot(pivot: f64, scale: f64, tol: f64) -> bool {
+    pivot.is_finite() && pivot != 0.0 && scale > 0.0 && (tol == 0.0 || pivot.abs() / scale > tol)
+}
+
+pub fn lu_factor(a: Matrix, tol: f64) -> Result<LuFactor, LinearError> {
+    if a.nrows != a.ncols { return .Err(.DimensionMismatch) }
+    if !valid_tol(tol) { return .Err(.InvalidTolerance) }
+    let n = a.nrows
+    let scale = matrix_scale(a)
+    let lu = a.clone()
+    let perm = Vec.filled<u64>(n, 0)
+    for i in 0..n { perm[i] = i }
+    let odd = false
+    for k in 0..n {
+        let pivot_row = k
+        let largest = lu.data[k*n+k].abs()
+        for i in k+1..n {
+            let v = lu.data[i*n+k].abs()
+            if v > largest { largest = v
+                pivot_row = i }
+        }
+        if !valid_pivot(largest, scale, tol) { return .Err(.Singular) }
+        if pivot_row != k {
+            for j in 0..n {
+                let tmp = lu.data[k*n+j]
+                lu.data[k*n+j] = lu.data[pivot_row*n+j]
+                lu.data[pivot_row*n+j] = tmp
+            }
+            let tmp = perm[k]
+            perm[k] = perm[pivot_row]
+            perm[pivot_row] = tmp
+            odd = !odd
+        }
+        let pivot = lu.data[k*n+k]
+        for i in k+1..n {
+            let f = lu.data[i*n+k] / pivot
+            if !f.is_finite() { return .Err(.NonFinite) }
+            lu.data[i*n+k] = f
+            for j in k+1..n {
+                let v = std.f64.fma(-f, lu.data[k*n+j], lu.data[i*n+j])
+                if !v.is_finite() { return .Err(.NonFinite) }
+                lu.data[i*n+j] = v
+            }
+        }
+    }
+    .Ok(LuFactor { packed: lu, perm, odd })
+}
+
+pub fn LuFactor.permutation(f: LuFactor) -> Vec<u64> { f.perm.clone() }
+
+pub fn LuFactor.lower(f: LuFactor) -> Matrix {
+    let n = f.packed.nrows
+    let data = Vec.filled<f64>(n*n, 0.0)
+    for i in 0..n {
+        data[i*n+i] = 1.0
+        for j in 0..i { data[i*n+j] = f.packed.data[i*n+j] }
+    }
+    Matrix { nrows: n, ncols: n, data }
+}
+
+pub fn LuFactor.upper(f: LuFactor) -> Matrix {
+    let n = f.packed.nrows
+    let data = Vec.filled<f64>(n*n, 0.0)
+    for i in 0..n {
+        for j in i..n { data[i*n+j] = f.packed.data[i*n+j] }
+    }
+    Matrix { nrows: n, ncols: n, data }
+}
+
+// Solve Ux=y with checked triangular pivots; used for both LU and QR.
+priv fn upper_solve(u: Matrix, y: [f64]) -> Result<Vec<f64>, LinearError> {
+    let n = u.nrows
+    if n != u.ncols || n != y.len() { return .Err(.DimensionMismatch) }
+    let x = Vec.filled<f64>(n, 0.0)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let s = bloodfin.numerics.Sum.new()
+        if !s.add(y[i]) { return .Err(.NonFinite) }
+        for j in i+1..n {
+            if !s.add(-u.data[i*n+j]*x[j]) { return .Err(.NonFinite) }
+        }
+        let .Ok(v) = numeric_sum(s) else { return .Err(.NonFinite) }
+        let p = u.data[i*n+i]
+        if p == 0.0 { return .Err(.Singular) }
+        let z = v / p
+        if !z.is_finite() { return .Err(.NonFinite) }
+        x[i] = z
+    }
+    .Ok(x)
+}
+
+pub fn LuFactor.solve(f: LuFactor, b: [f64]) -> Result<Vec<f64>, LinearError> {
+    let n = f.packed.nrows
+    if b.len() != n { return .Err(.DimensionMismatch) }
+    let y = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let s = bloodfin.numerics.Sum.new()
+        if !s.add(b[f.perm[i]]) { return .Err(.NonFinite) }
+        for j in 0..i { if !s.add(-f.packed.data[i*n+j]*y[j]) { return .Err(.NonFinite) } }
+        let .Ok(v) = numeric_sum(s) else { return .Err(.NonFinite) }
+        y[i] = v
+    }
+    upper_solve(f.packed, y)
+}
+
+// Signed log determinant avoids overflow/underflow of the raw pivot product.
+pub fn LuFactor.slogdet(f: LuFactor) -> Result<(i64, f64), LinearError> {
+    let n = f.packed.nrows
+    let sign: i64 = if f.odd { -1 } else { 1 }
+    let logs = bloodfin.numerics.Sum.new()
+    for i in 0..n {
+        let p = f.packed.data[i*n+i]
+        if p < 0.0 { sign = -sign }
+        if !logs.add(p.abs().ln()) { return .Err(.NonFinite) }
+    }
+    match numeric_sum(logs) { .Ok(v) => .Ok((sign,v)), .Err(e) => .Err(e) }
+}
+
+// Cholesky on a symmetric positive definite matrix. Validate symmetry
+// against the input max-absolute scale and average accepted off-diagonal pairs.
+pub fn cholesky(a: Matrix, tol: f64) -> Result<CholeskyFactor, LinearError> {
+    if a.nrows != a.ncols { return .Err(.DimensionMismatch) }
+    if !valid_tol(tol) { return .Err(.InvalidTolerance) }
+    let n = a.nrows
+    let scale = matrix_scale(a)
+    if scale == 0.0 { return .Err(.NotPositiveDefinite) }
+    for i in 0..n {
+        for j in 0..i {
+            let d = (a.data[i*n+j]/scale - a.data[j*n+i]/scale).abs()
+            if (tol == 0.0 && a.data[i*n+j] != a.data[j*n+i]) || d > tol { return .Err(.NotSymmetric) }
+        }
+    }
+    let data = Vec.filled<f64>(n*n, 0.0)
+    for i in 0..n {
+        for j in 0..=i {
+            let s = bloodfin.numerics.Sum.new()
+            let target = if i == j || a.data[i*n+j] == a.data[j*n+i] { a.data[i*n+j] } else { a.data[i*n+j]*0.5 + a.data[j*n+i]*0.5 }
+            if !s.add(target) { return .Err(.NonFinite) }
+            for k in 0..j { if !s.add(-data[i*n+k]*data[j*n+k]) { return .Err(.NonFinite) } }
+            let .Ok(v) = numeric_sum(s) else { return .Err(.NonFinite) }
+            if i == j {
+                if v <= 0.0 { return .Err(.NotPositiveDefinite) }
+                if !valid_pivot(v,scale,tol) { return .Err(.Singular) }
+                data[i*n+j] = v.sqrt()
+            } else {
+                let z = v / data[j*n+j]
+                if !z.is_finite() { return .Err(.NonFinite) }
+                data[i*n+j] = z
+            }
+        }
+    }
+    .Ok(CholeskyFactor { lower: Matrix { nrows:n, ncols:n, data } })
+}
+pub fn CholeskyFactor.lower(f: CholeskyFactor) -> Matrix { f.lower.clone() }
+pub fn CholeskyFactor.solve(f: CholeskyFactor, b: [f64]) -> Result<Vec<f64>, LinearError> {
+    let n = f.lower.nrows
+    if b.len() != n { return .Err(.DimensionMismatch) }
+    let y = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let s = bloodfin.numerics.Sum.new()
+        if !s.add(b[i]) { return .Err(.NonFinite) }
+        for j in 0..i { if !s.add(-f.lower.data[i*n+j]*y[j]) { return .Err(.NonFinite) } }
+        let .Ok(v) = numeric_sum(s) else { return .Err(.NonFinite) }
+        let z = v / f.lower.data[i*n+i]
+        if !z.is_finite() { return .Err(.NonFinite) }
+        y[i] = z
+    }
+    upper_solve(f.lower.transpose(), y)
+}
+
+// Thin QR for full-column-rank tall or square matrices. Modified
+// Gram-Schmidt with reorthogonalisation (two passes per column).
+pub fn qr_factor(a: Matrix, tol: f64) -> Result<QrFactor, LinearError> {
+    if a.nrows < a.ncols { return .Err(.DimensionMismatch) }
+    if !valid_tol(tol) { return .Err(.InvalidTolerance) }
+    let m = a.nrows
+    let n = a.ncols
+    let scale = matrix_scale(a)
+    if scale == 0.0 { return .Err(.RankDeficient) }
+    let q = Vec.filled<f64>(m*n,0.0)
+    let r = Vec.filled<f64>(n*n,0.0)
+    let v = Vec.filled<f64>(m,0.0)
+    for j in 0..n {
+        for i in 0..m { v[i] = a.data[i*n+j] }
+        for _ in 0..2u64 {
+            for k in 0..j {
+                let s = bloodfin.numerics.Sum.new()
+                for i in 0..m { if !s.add(q[i*n+k]*v[i]) { return .Err(.NonFinite) } }
+                let .Ok(h) = numeric_sum(s) else { return .Err(.NonFinite) }
+                let total = r[k*n+j] + h
+                if !total.is_finite() { return .Err(.NonFinite) }
+                r[k*n+j] = total
+                for i in 0..m {
+                    let z = std.f64.fma(-h,q[i*n+k],v[i])
+                    if !z.is_finite() { return .Err(.NonFinite) }
+                    v[i] = z
+                }
+            }
+        }
+        let .Ok(length) = norm2(v) else { return .Err(.NonFinite) }
+        if !valid_pivot(length,scale,tol) { return .Err(.RankDeficient) }
+        r[j*n+j] = length
+        for i in 0..m { q[i*n+j] = v[i] / length }
+    }
+    .Ok(QrFactor { q: Matrix { nrows:m,ncols:n,data:q }, r:Matrix { nrows:n,ncols:n,data:r } })
+}
+pub fn QrFactor.q(f: QrFactor) -> Matrix { f.q.clone() }
+pub fn QrFactor.r(f: QrFactor) -> Matrix { f.r.clone() }
+
+pub fn QrFactor.solve_least_squares(f: QrFactor, b: [f64]) -> Result<Vec<f64>, LinearError> {
+    if b.len() != f.q.nrows { return .Err(.DimensionMismatch) }
+    match matvec(f.q.transpose(), b) {
+        .Err(e) => .Err(e),
+        .Ok(y) => upper_solve(f.r,y),
+    }
+}

@@ -1,0 +1,13 @@
+# Monte Carlo pricing
+
+The pricing estimator uses constant-parameter risk-neutral GBM with drift r-q and exact transition at each equally spaced date. European payoffs require only a terminal draw, regardless of requested steps. Arithmetic Asian options average the positive-date fixings (excluding initial spot), using exactly the requested discrete fixing count. All payoffs are discounted at exp(-rT).
+
+Config.observations counts independent estimator observations. Plain sampling uses one path per observation; antithetic uses one draw sequence and its negation, averages the two discounted payoffs and measures uncertainty across the pair averages. Thus an antithetic standard error is **not** calculated as if the two correlated paths were independent. Path counts exclude pilot paths, which are reported separately.
+
+Control sampling uses discounted terminal stock X with known expectation S0 exp(-qT). Estimate beta = Cov(X,Y)/Var(X) on a distinct initial pilot block, then hold beta fixed over the main sample; corrected observations Y-beta*(X-E[X]) are accumulated with mergeable running moments. Price and standard error refer to the corrected observations; raw_price and raw_standard_error refer to the identical uncorrected main observations. In zero maturity/volatility cases skip the pilot fit, beta=0. Reject a nondegenerate stochastic pilot with zero measured variance rather than divide by zero.
+
+The reported interval is mean � 1.959963984540054 * sample standard deviation / sqrt(observations), a large-sample normal approximation, not a guaranteed finite-sample coverage bound. Control-variate estimates and interval endpoints may be negative. The reported standard error is conditional on the fitted pilot coefficient. No claim is made that variance reduction improves every sample; compare uncertainty at equal path budgets, including any pilot expense.
+
+Bound total path transitions to 100 million, main observations to one million, fixes to ten thousand. Reject inconsistent pilot usage, nonfinite or invalid parameters, unrepresentable transitions and moment overflows. No exercise optimisation, transaction costs, path-dependent continuous barrier monitoring or stochastic calibration in this module.
+
+Fixtures cover European comparison against independent analytic BSM, deterministic arithmetic Asian cashflows, antithetic path accounting, pilot correction and fixed-seed variance reduction, reproducibility, one-fixing equivalence and input refusal. Sampling-based tests use deterministic seed and tolerance based on estimated standard errors; they are not evidence of universal statistical accuracy.

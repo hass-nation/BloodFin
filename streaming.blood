@@ -1,0 +1,290 @@
+namespace bloodfin.stats
+
+@derive(Copy)
+pub enum StatsError { Empty, NonFinite, CountLimit, LengthMismatch, InvalidWeight, InvalidProbability, Unsorted, Degenerate }
+
+// Counts above 2^53 cannot all be represented exactly as f64.
+priv fn count_limit() -> u64 { 9007199254740992 }
+
+@derive(Copy)
+pub struct RunningMoments {
+    priv n: u64,
+    priv avg: f64,
+    priv m2: f64,
+    priv low: f64,
+    priv high: f64,
+}
+
+pub fn RunningMoments.new() -> RunningMoments {
+    RunningMoments { n: 0, avg: 0.0, m2: 0.0, low: 0.0, high: 0.0 }
+}
+
+pub fn RunningMoments.count(s: RunningMoments) -> u64 { s.n }
+
+// The update is transactional: no mutation before all intermediate checks pass.
+pub fn RunningMoments.push(mut s: RunningMoments, x: f64) -> Result<u64, StatsError> {
+    if !x.is_finite() { return .Err(.NonFinite) }
+    if s.n == count_limit() { return .Err(.CountLimit) }
+    if s.n == 0 {
+        s.n = 1
+        s.avg = x
+        s.low = x
+        s.high = x
+        return .Ok(1)
+    }
+    let n = s.n + 1
+    let d = x - s.avg
+    let avg = s.avg + d / n.to_f64()
+    let m2 = s.m2 + d * (x - avg)
+    if !avg.is_finite() || !m2.is_finite() || m2 < 0.0 { return .Err(.NonFinite) }
+    s.n = n
+    s.avg = avg
+    s.m2 = m2
+    s.low = s.low.min(x)
+    s.high = s.high.max(x)
+    .Ok(n)
+}
+
+// Parallel central-moment identity: C = Ca + Cb + delta^2 * na * nb / n.
+pub fn RunningMoments.merge(mut a: RunningMoments, b: RunningMoments) -> Result<u64, StatsError> {
+    if b.n == 0 { return .Ok(a.n) }
+    if a.n == 0 {
+        a.n = b.n
+        a.avg = b.avg
+        a.m2 = b.m2
+        a.low = b.low
+        a.high = b.high
+        return .Ok(a.n)
+    }
+    if b.n > count_limit() - a.n { return .Err(.CountLimit) }
+    let n = a.n + b.n
+    let d = b.avg - a.avg
+    let w = b.n.to_f64() / n.to_f64()
+    let avg = a.avg + d * w
+    let correction = (d * w) * d * a.n.to_f64()
+    let m2 = a.m2 + b.m2 + correction
+    if !avg.is_finite() || !m2.is_finite() || m2 < 0.0 { return .Err(.NonFinite) }
+    a.n = n
+    a.avg = avg
+    a.m2 = m2
+    a.low = a.low.min(b.low)
+    a.high = a.high.max(b.high)
+    .Ok(n)
+}
+
+pub fn RunningMoments.summary(s: RunningMoments) -> Result<Moments, StatsError> {
+    if s.n == 0 { return .Err(.Empty) }
+    let sample: Option<f64> = if s.n > 1 { Option.Some(s.m2 / (s.n - 1).to_f64()) } else { .None }
+    .Ok(Moments { count: s.n, mean: s.avg, population_variance: s.m2 / s.n.to_f64(), sample_variance: sample })
+}
+
+pub fn RunningMoments.extrema(s: RunningMoments) -> Result<(f64, f64), StatsError> {
+    if s.n == 0 { return .Err(.Empty) }
+    .Ok((s.low, s.high))
+}
+
+pub fn running_moments(xs: [f64]) -> Result<RunningMoments, StatsError> {
+    let s = RunningMoments.new()
+    for x in xs {
+        if s.push(x) is .Err(e) { return .Err(e) }
+    }
+    .Ok(s)
+}
+
+@derive(Copy)
+pub struct RunningCovariance {
+    priv n: u64,
+    priv mx: f64,
+    priv my: f64,
+    priv xx: f64,
+    priv yy: f64,
+    priv xy: f64,
+}
+
+@derive(Copy)
+pub struct Covariance {
+    pub count: u64,
+    pub mean_x: f64,
+    pub mean_y: f64,
+    pub population_covariance: f64,
+    pub sample_covariance: Option<f64>,
+    pub correlation: Option<f64>,
+}
+
+pub fn RunningCovariance.new() -> RunningCovariance {
+    RunningCovariance { n: 0, mx: 0.0, my: 0.0, xx: 0.0, yy: 0.0, xy: 0.0 }
+}
+
+pub fn RunningCovariance.push(mut s: RunningCovariance, x: f64, y: f64) -> Result<u64, StatsError> {
+    if !x.is_finite() || !y.is_finite() { return .Err(.NonFinite) }
+    if s.n == count_limit() { return .Err(.CountLimit) }
+    if s.n == 0 {
+        s.n = 1
+        s.mx = x
+        s.my = y
+        return .Ok(1)
+    }
+    let n = s.n + 1
+    let dx = x - s.mx
+    let dy = y - s.my
+    let mx = s.mx + dx / n.to_f64()
+    let my = s.my + dy / n.to_f64()
+    let xx = s.xx + dx * (x - mx)
+    let yy = s.yy + dy * (y - my)
+    let xy = s.xy + dx * (y - my)
+    if !mx.is_finite() || !my.is_finite() || !xx.is_finite() || !yy.is_finite() ||
+       !xy.is_finite() || xx < 0.0 || yy < 0.0 { return .Err(.NonFinite) }
+    s.n = n
+    s.mx = mx
+    s.my = my
+    s.xx = xx
+    s.yy = yy
+    s.xy = xy
+    .Ok(n)
+}
+
+// Merge two disjoint partitions without revisiting their observations.
+pub fn RunningCovariance.merge(mut a: RunningCovariance, b: RunningCovariance) -> Result<u64, StatsError> {
+    if b.n == 0 { return .Ok(a.n) }
+    if a.n == 0 {
+        a.n = b.n
+        a.mx = b.mx
+        a.my = b.my
+        a.xx = b.xx
+        a.yy = b.yy
+        a.xy = b.xy
+        return .Ok(a.n)
+    }
+    if b.n > count_limit() - a.n { return .Err(.CountLimit) }
+    let n = a.n + b.n
+    let w = b.n.to_f64() / n.to_f64()
+    let dx = b.mx - a.mx
+    let dy = b.my - a.my
+    let mx = a.mx + dx * w
+    let my = a.my + dy * w
+    let xx = a.xx + b.xx + (dx * w) * dx * a.n.to_f64()
+    let yy = a.yy + b.yy + (dy * w) * dy * a.n.to_f64()
+    let xy = a.xy + b.xy + (dx * w) * dy * a.n.to_f64()
+    if !mx.is_finite() || !my.is_finite() || !xx.is_finite() || !yy.is_finite() ||
+       !xy.is_finite() || xx < 0.0 || yy < 0.0 { return .Err(.NonFinite) }
+    a.n = n
+    a.mx = mx
+    a.my = my
+    a.xx = xx
+    a.yy = yy
+    a.xy = xy
+    .Ok(n)
+}
+
+pub fn RunningCovariance.summary(s: RunningCovariance) -> Result<Covariance, StatsError> {
+    if s.n == 0 { return .Err(.Empty) }
+    let sample: Option<f64> = if s.n > 1 { Option.Some(s.xy / (s.n - 1).to_f64()) } else { .None }
+    let correlation: Option<f64> = .None
+    if s.n > 1 && s.xx > 0.0 && s.yy > 0.0 {
+        // Divide by the larger scale first to avoid an overflowing product.
+        let sx = s.xx.sqrt()
+        let sy = s.yy.sqrt()
+        let r = s.xy / sx.max(sy) / sx.min(sy)
+        if !r.is_finite() || r.abs() > 1.0 + 1e-12 { return .Err(.NonFinite) }
+        correlation = .Some(r.max(-1.0).min(1.0))
+    }
+    .Ok(Covariance { count: s.n, mean_x: s.mx, mean_y: s.my,
+                     population_covariance: s.xy / s.n.to_f64(),
+                     sample_covariance: sample, correlation })
+}
+
+pub fn covariance(xs: [f64], ys: [f64]) -> Result<Covariance, StatsError> {
+    if xs.len() != ys.len() { return .Err(.LengthMismatch) }
+    let s = RunningCovariance.new()
+    for i in 0..xs.len() {
+        if s.push(xs[i], ys[i]) is .Err(e) { return .Err(e) }
+    }
+    s.summary()
+}
+
+// Weighted mean uses online convex combination; zero weights contribute nothing.
+// Reject negative weights, nonfinite values and a total that cannot be represented.
+pub fn weighted_mean(xs: [f64], weights: [f64]) -> Result<f64, StatsError> {
+    if xs.len() != weights.len() { return .Err(.LengthMismatch) }
+    let total = 0.0
+    let mean = 0.0
+    for i in 0..xs.len() {
+        let x = xs[i]
+        let w = weights[i]
+        if !x.is_finite() || !w.is_finite() { return .Err(.NonFinite) }
+        if w < 0.0 { return .Err(.InvalidWeight) }
+        if w > 0.0 {
+            let next = total + w
+            if !next.is_finite() { return .Err(.NonFinite) }
+            if total == 0.0 { mean = x } else {
+                let ratio = w / next
+                mean = mean * (1.0 - ratio) + x * ratio
+            }
+            if !mean.is_finite() { return .Err(.NonFinite) }
+            total = next
+        }
+    }
+    if total == 0.0 { return .Err(.Empty) }
+    .Ok(mean)
+}
+
+// Hyndman-Fan type 7: rank=(n-1)p, linear interpolation of adjacent ranks.
+// O(n) validation, O(1) interpolation. Input must be ascending.
+pub fn quantile_sorted(xs: [f64], p: f64) -> Result<f64, StatsError> {
+    if !p.is_finite() || p < 0.0 || p > 1.0 { return .Err(.InvalidProbability) }
+    let n = xs.len()
+    if n == 0 { return .Err(.Empty) }
+    if n > count_limit() { return .Err(.CountLimit) }
+    for i in 0..n {
+        if !xs[i].is_finite() { return .Err(.NonFinite) }
+        if i > 0 && xs[i] < xs[i - 1] { return .Err(.Unsorted) }
+    }
+    if n == 1 || p == 0.0 { return .Ok(xs[0]) }
+    if p == 1.0 { return .Ok(xs[n - 1]) }
+    let rank = (n - 1).to_f64() * p
+    let lo = rank.to_u64()
+    if lo >= n - 1 { return .Ok(xs[n - 1]) }
+    let frac = rank - lo.to_f64()
+    let y = xs[lo] * (1.0 - frac) + xs[lo + 1] * frac
+    if !y.is_finite() { return .Err(.NonFinite) }
+    .Ok(y)
+}
+
+// Original max-heap construction and extraction for deterministic O(n log n)
+// sorting of caller-owned scratch. No allocation, no copied sort implementation.
+priv fn sift_down(mut xs: [f64], start: u64, end: u64) {
+    let root = start
+    while root < end / 2 {
+        let child = root * 2 + 1
+        let best = child
+        if child + 1 < end && xs[child + 1] > xs[child] { best = child + 1 }
+        if xs[root] >= xs[best] { return }
+        let tmp = xs[root]
+        xs[root] = xs[best]
+        xs[best] = tmp
+        root = best
+    }
+}
+
+// Check all inputs before mutating; successful call sorts the given buffer.
+pub fn quantile_in_place(mut xs: [f64], p: f64) -> Result<f64, StatsError> {
+    if !p.is_finite() || p < 0.0 || p > 1.0 { return .Err(.InvalidProbability) }
+    let n = xs.len()
+    if n == 0 { return .Err(.Empty) }
+    if n > count_limit() { return .Err(.CountLimit) }
+    for x in xs { if !x.is_finite() { return .Err(.NonFinite) } }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        sift_down(mut xs, start, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let tmp = xs[0]
+        xs[0] = xs[end]
+        xs[end] = tmp
+        sift_down(mut xs, 0, end)
+    }
+    quantile_sorted(xs, p)
+}

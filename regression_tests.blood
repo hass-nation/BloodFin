@@ -1,0 +1,179 @@
+namespace bloodfin.regression
+
+priv fn reg_near(a: f64,b: f64,tol: f64) -> bool { (a-b).abs() <= tol }
+priv fn reg_vector(a: [f64],b: [f64],tol: f64) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !reg_near(a[i],b[i],tol) { return false } }
+    true
+}
+
+test "OLS noisy fit coefficients metrics and standard errors analytical" {
+    let x: [f64;4] = [0.0,1.0,2.0,3.0]
+    let y: [f64;4] = [1.0,2.0,4.0,5.0]
+    let c: [f64;2] = [0.9,1.4]
+    let residuals: [f64;4] = [0.1,-0.3,0.3,-0.1]
+    let levers: [f64;4] = [0.7,0.3,0.3,0.7]
+    let .Ok(a) = bloodfin.linalg.Matrix.from_row_major(4,1,x) else {assert false
+        return}
+    let .Ok(f) = fit_ols(a,y,true,1e-12) else {assert false
+        return}
+    let m = f.metrics()
+    assert reg_vector(f.coefficients(),c,1e-12)
+    assert reg_vector(f.residual_values(),residuals,1e-12)
+    assert reg_vector(f.leverages(),levers,1e-12)
+    assert m.observations == 4
+    assert m.positive_weight_count == 4
+    assert m.parameters == 2
+    assert m.residual_df == 2
+    assert reg_near(m.rss,0.2,1e-12)
+    assert reg_near(m.tss,10.0,1e-12)
+    assert reg_near(m.r_squared ?? -1.0,0.98,1e-12)
+    assert reg_near(m.adjusted_r_squared ?? -1.0,0.97,1e-12)
+    assert reg_near(m.residual_variance ?? -1.0,0.1,1e-12)
+    assert reg_near(m.rmse,0.05f64.sqrt(),1e-12)
+    let .Some(se)=f.standard_errors() else {assert false
+        return}
+    assert reg_near(se[0],0.07f64.sqrt(),1e-12)
+    assert reg_near(se[1],0.02f64.sqrt(),1e-12)
+}
+
+test "OLS two-feature exact plane and prediction" {
+    let x: [f64;8]=[0.0,0.0,1.0,0.0,0.0,1.0,1.0,1.0]
+    let y: [f64;4]=[2.0,5.0,6.0,9.0]
+    let c: [f64;3]=[2.0,3.0,4.0]
+    let .Ok(a)=bloodfin.linalg.Matrix.from_row_major(4,2,x) else {assert false
+        return}
+    let .Ok(f)=fit_ols(a,y,true,1e-12) else {assert false
+        return}
+    assert reg_vector(f.coefficients(),c,1e-12)
+    assert reg_vector(f.fitted_values(),y,1e-12)
+    let z: [f64;2]=[2.0,3.0]
+    let .Ok(b)=bloodfin.linalg.Matrix.from_row_major(1,2,z) else {assert false
+        return}
+    let .Ok(pred)=f.predict(b) else {assert false
+        return}
+    assert reg_near(pred[0],20.0,1e-12)
+}
+
+test "OLS no intercept uncentered diagnostics" {
+    let x: [f64;3] = [1.0,2.0,3.0]
+    let y: [f64;3] = [2.0,4.0,6.0]
+    let .Ok(a)=bloodfin.linalg.Matrix.from_row_major(3,1,x) else {assert false
+        return}
+    let .Ok(f)=fit_ols(a,y,false,1e-12) else {assert false
+        return}
+    assert reg_near(f.coefficients()[0],2.0,1e-12)
+    let m=f.metrics()
+    assert reg_near(m.tss,56.0,1e-12)
+    assert reg_near(m.r_squared ?? -1.0,1.0,1e-12)
+    assert m.parameters==1
+    assert m.residual_df==2
+}
+
+test "WLS weighted analytic fit and invariant weight scaling" {
+    let x: [f64;3]=[0.0,1.0,2.0]
+    let y: [f64;3]=[1.0,2.0,5.0]
+    let w: [f64;3]=[1.0,2.0,1.0]
+    let ww: [f64;3]=[1e100,2e100,1e100]
+    let expected: [f64;2]=[0.5,2.0]
+    let .Ok(a)=bloodfin.linalg.Matrix.from_row_major(3,1,x) else {assert false
+        return}
+    let .Ok(f)=fit_wls(a,y,w,true,1e-12) else {assert false
+        return}
+    let .Ok(g)=fit_wls(a,y,ww,true,1e-12) else {assert false
+        return}
+    assert reg_vector(f.coefficients(),expected,1e-12)
+    assert reg_vector(g.coefficients(),expected,1e-12)
+    let m=f.metrics()
+    assert reg_near(m.weight_scale,2.0,0.0)
+    assert reg_near(m.normalized_weight_sum,2.0,1e-12)
+    assert reg_near(m.rss,0.5,1e-12)
+    assert reg_near(m.tss,4.5,1e-12)
+    assert reg_near(m.r_squared ?? -1.0,8.0/9.0,1e-12)
+    let .Some(se)=f.standard_errors() else {assert false
+        return}
+    assert reg_near(se[0],0.75f64.sqrt(),1e-12)
+    assert reg_near(se[1],0.5f64.sqrt(),1e-12)
+}
+
+test "WLS zero weight excludes outlier from objective and leverage" {
+    let x: [f64;4]=[0.0,1.0,2.0,3.0]
+    let y: [f64;4]=[1.0,3.0,5.0,100.0]
+    let w: [f64;4]=[1.0,1.0,1.0,0.0]
+    let expected: [f64;2]=[1.0,2.0]
+    let .Ok(a)=bloodfin.linalg.Matrix.from_row_major(4,1,x) else {assert false
+        return}
+    let .Ok(f)=fit_wls(a,y,w,true,1e-12) else {assert false
+        return}
+    assert reg_vector(f.coefficients(),expected,1e-12)
+    assert reg_near(f.fitted_values()[3],7.0,1e-12)
+    assert reg_near(f.residual_values()[3],93.0,1e-12)
+    assert reg_near(f.leverages()[3],0.0,1e-12)
+    assert f.metrics().positive_weight_count == 3
+    assert f.metrics().residual_df == 1
+}
+
+test "OLS constant target undefined R squared" {
+    let x: [f64;3]=[0.0,1.0,2.0]
+    let y: [f64;3]=[0.0,0.0,0.0]
+    let .Ok(a)=bloodfin.linalg.Matrix.from_row_major(3,1,x) else {assert false
+        return}
+    let .Ok(f)=fit_ols(a,y,true,1e-12) else {assert false
+        return}
+    let m=f.metrics()
+    assert m.r_squared is .None
+    assert m.adjusted_r_squared is .None
+    assert reg_near(m.rss,0.0,0.0)
+}
+
+test "OLS saturated fit has no residual variance or standard error" {
+    let x: [f64;2]=[0.0,1.0]
+    let y: [f64;2]=[2.0,5.0]
+    let .Ok(a)=bloodfin.linalg.Matrix.from_row_major(2,1,x) else {assert false
+        return}
+    let .Ok(f)=fit_ols(a,y,true,1e-12) else {assert false
+        return}
+    let m=f.metrics()
+    assert m.residual_df==0
+    assert m.residual_variance is .None
+    assert m.adjusted_r_squared is .None
+    assert f.standard_errors() is .None
+}
+
+test "regression rank deficiency and malformed weights" {
+    let x: [f64;3]=[1.0,1.0,1.0]
+    let y: [f64;3]=[1.0,2.0,3.0]
+    let zero: [f64;3]=[0.0,0.0,0.0]
+    let neg: [f64;3]=[1.0,-1.0,1.0]
+    let sparse: [f64;3]=[1.0,0.0,0.0]
+    let short: [f64;2]=[1.0,1.0]
+    let .Ok(a)=bloodfin.linalg.Matrix.from_row_major(3,1,x) else {assert false
+        return}
+    assert fit_ols(a,y,true,1e-12) is .Err(.RankDeficient)
+    assert fit_wls(a,y,zero,false,1e-12) is .Err(.InvalidWeights)
+    assert fit_wls(a,y,neg,false,1e-12) is .Err(.InvalidWeights)
+    assert fit_wls(a,y,sparse,true,1e-12) is .Err(.RankDeficient)
+    assert fit_wls(a,y,short,false,1e-12) is .Err(.LengthMismatch)
+}
+
+test "regression rejects nonfinite targets even at zero weight" {
+    let x: [f64;3]=[0.0,1.0,2.0]
+    let y: [f64;3]=[1.0,2.0,std.f64.NAN]
+    let w: [f64;3]=[1.0,1.0,0.0]
+    let .Ok(a)=bloodfin.linalg.Matrix.from_row_major(3,1,x) else {assert false
+        return}
+    assert fit_wls(a,y,w,true,1e-12) is .Err(.NonFinite)
+}
+
+test "prediction requires same feature count" {
+    let x: [f64;3]=[0.0,1.0,2.0]
+    let y: [f64;3]=[1.0,2.0,3.0]
+    let w: [f64;2]=[1.0,2.0]
+    let .Ok(a)=bloodfin.linalg.Matrix.from_row_major(3,1,x) else {assert false
+        return}
+    let .Ok(f)=fit_ols(a,y,true,1e-12) else {assert false
+        return}
+    let .Ok(b)=bloodfin.linalg.Matrix.from_row_major(1,2,w) else {assert false
+        return}
+    assert f.predict(b) is .Err(.LengthMismatch)
+}

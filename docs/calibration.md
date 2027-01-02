@@ -1,0 +1,9 @@
+# Batch I calibration and integrated validation
+
+fit_flat_vol estimates a single common annualised volatility from a basket of European option quotes, minimising weighted mean squared price error. Contracts may differ by strike, maturity and side; vol input in each quote is ignored. Prices must lie between discounted intrinsic (inclusive) and the finite theoretical upper bound (exclusive), with strictly positive weights. Weights are scaled by their maximum and normalised with compensated sum. Grid scanning checks endpoints and all grid points; golden-section refinement runs in the neighbourhood of the best grid point. This is a bounded local refinement, not a globally certified optimiser for arbitrary noisy quotes.
+
+The report records fitted volatility, weighted RMSE, largest absolute price residual, every market/model/error/weight tuple, search status, whether RMSE meets the requested tolerance, whether a bound is active and evaluation count. The search can converge while residuals remain large, and bound-limited estimates are explicit. The fit does not extrapolate a market smile or calibrate rates, dividend yields or stochastic dynamics.
+
+Integrated verification assembles dates, cashflows, discount curves and swaps to reproduce par values; calibrates option prices and cross-checks surface, tree and Monte Carlo estimates; compares numerical Greeks with full repricing; and compares portfolio optimisation covariance with decomposed factor variance and scenario tail risk. These are consistency checks across independently implemented algorithms; synthetic data and fixed seeds are not market validation.
+
+All benchmark workloads are source-defined. Actual native tests, timings and supported-platform validation remain separate release gates. Do not cite VM execution as native verification or claim benchmark timings that have not been measured.

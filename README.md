@@ -1,34 +1,39 @@
 # BloodFin
 
-[![BloodFin CI](https://github.com/hass-nation/BloodFin/actions/workflows/ci.yml/badge.svg)](https://github.com/hass-nation/BloodFin/actions/workflows/ci.yml)
+An original MIT-licensed quantitative finance and numerical research library written in Blood. No Python runtime or third-party source-code porting. The research core has no external package dependencies, networking or real-money execution. Blood is pre-alpha; the library is not production trading software.
 
-An original MIT-licensed quantitative finance and numerical research library written in Blood. No Python runtime, no external package dependencies, no networking, and no real-money execution. Research use only; Blood is pre-alpha.
+**Development snapshot:** Batch I candidate v0.22.0, with 240/240 VM tests passed. Package metadata remains v0.2.0 pending native validation and a tagged release. See [development status](DEVELOPMENT_STATUS.md) for actual verified outcomes, [the 40-milestone plan](BATCH_PLAN.md) for the current version schedule, and [engineering policy](ROADMAP.md) for original implementation and release principles. The older version grouping in the engineering policy was superseded by BATCH_PLAN.md.
 
-## v0.2.0 — numerical foundations
+## Core API
 
-- Dividend-adjusted Black–Scholes–Merton European options, analytical Greeks and bounded implied volatility.
-- Bisection, safeguarded secant and Newton bracketed scalar solvers with residual, interval, iteration and evaluation diagnostics.
-- Neumaier compensated summation, composite trapezoid/Simpson integration and checked piecewise linear interpolation with explicit boundary policies.
-- Streaming Welford moments, log returns and annualised volatility.
-- Native regression and invariant tests, including 300 pricing scenarios; native benchmark harness.
-
-Original implementations are derived from mathematical definitions, not copied or translated from third-party libraries. See the [engineering roadmap](ROADMAP.md), [numerics design](docs/numerics.md) and [changelog](CHANGELOG.md).
+| Area | Namespace | Design and limitations |
+|---|---|---|
+| Numerical methods | bloodfin.numerics | [Roots and summation](docs/numerics.md), [optimisation and adaptive integration](docs/adaptive.md) |
+| Statistics and distributions | bloodfin.stats, bloodfin.probability, bloodfin.timeseries | [Streaming moments](docs/statistics.md), [probability](docs/probability.md), [time series](docs/timeseries.md) |
+| Linear algebra and regression | bloodfin.linalg, bloodfin.regression | [Matrices](docs/matrices.md), [factorisations](docs/factorizations.md), [regression](docs/regression.md) |
+| Financial time and fixed income | bloodfin.time, bloodfin.fixedincome, bloodfin.curves | [Dates](docs/dates.md), [bonds](docs/bonds.md), [yield curves](docs/curves.md) |
+| Derivatives | bloodfin.pricing, bloodfin.derivatives, bloodfin.volatility, bloodfin.instruments | [Trees](docs/trees.md), [surfaces and Greeks](docs/volatility.md), [swaps/forwards/futures](docs/instruments.md) |
+| Stochastic models | bloodfin.stochastic, bloodfin.montecarlo, bloodfin.models | [Simulation](docs/stochastic.md), [Monte Carlo](docs/montecarlo.md), [short-rate/Heston models](docs/models.md) |
+| Risk and asset allocation | bloodfin.risk, bloodfin.stress, bloodfin.portfolio | [Historical risk](docs/risk.md), [factor stress](docs/stress.md), [portfolio optimisation](docs/portfolio.md) |
+| Calibration | bloodfin.calibration | [Flat volatility calibration](docs/calibration.md) |
 
 ## Build, test and benchmark
 
-Install the pinned [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) toolchain (Windows support is experimental).
+Install the pinned [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) toolchain. Verify the distribution archive against the corresponding upstream SHA256SUMS.txt. Windows native linking requires the appropriate SDK and compiler runtime; installation and supported-platform status are separate release gates.
+
+Run in the package root:
 
 ```sh
 blood --version
 blood check
-blood test
-blood test --engine native
+blood test --engine vm --timeout 30
+blood test --engine native --timeout 30
 blood bench --samples 3
 ```
 
-Both test engines are verified on GitHub Actions Ubuntu 24.04. Follow CI for the current commit status. The compiler release is pinned and checked against upstream SHA256SUMS.txt. No Python is required.
+Only claim native support for a platform after those native tests actually pass. Benchmark workloads are present, but their timings must be measured rather than inferred from VM results. No Python is required.
 
-## Example: price and implied volatility
+## European pricing
 
 ```blood
 let p = bloodfin.pricing.European {
@@ -39,40 +44,17 @@ let call = bloodfin.pricing.price(.Call, p)
 let iv = bloodfin.pricing.implied_volatility(.Call, p, 9.227005508154036, 5.0, 1e-10)
 ```
 
-Both calls return Option<f64>. Invalid/unrepresentable inputs return None. Rates are continuously compounded decimals; expiry is years. Greeks use per-unit volatility/rate changes and theta per year. Implied volatility requires residual convergence, not just interval localisation.
+Both calls return Option<f64>. Rates and volatility are decimals, expiry is in years, and Greeks use per-unit rate and volatility changes. Implied volatility requires a price residual within tolerance.
 
-## Example: scalar root
-
-```blood
-let cfg = bloodfin.numerics.RootConfig {
-    x_tol: 1e-14, f_tol: 1e-12, max_iter: 128, method: .Secant
-}
-let result = bloodfin.numerics.bracketed(0.0, 2.0, cfg) { x =>
-    Option.Some(x * x - 2.0)
-}
-```
-
-The result is Result<RootReport, NumericError>. A report can distinguish successful residual convergence from mere interval localisation, exhausted iterations, or machine-precision stagnation. Inspect `residual_met()` before using the estimate.
-
-## Example: integration and interpolation
+## Historical tail risk
 
 ```blood
-let result = bloodfin.numerics.integrate(0.0, std.f64.PI, 100, .Simpson) { x =>
-    Option.Some(x.sin())
-}
-let knots: [f64; 3] = [0.0, 1.0, 2.0]
-let values: [f64; 3] = [1.0, 2.0, 4.0]
-let y = bloodfin.numerics.interpolate(knots, values, 1.5, .Reject)
+let report = bloodfin.risk.historical([1.0f64, 2.0, 3.0, 4.0], 0.625)
 ```
 
-The integration report includes value and evaluation count; fixed grids do not certify truncation error. Interpolation validates its grid on every call and does not extrapolate unless requested.
+Losses are signed (positive for a loss). The result distinguishes errors and returns empirical VaR and fractional-tail expected shortfall. For this illustrative sample the VaR is 3 and expected shortfall is 11/3. It is not a forecast or financial recommendation.
 
-## References
+## Development policy
 
-- Blood language and packages: https://github.com/anomalyco/blood/tree/v0.0.28/docs/guide
-- Blood performance guide: https://github.com/anomalyco/blood/blob/v0.0.28/docs/guide/perf.md
-- Black–Scholes (1973): https://doi.org/10.1086/260062
-- Merton (1973): https://doi.org/10.2307/3003143
-- Welford (1962): https://doi.org/10.1080/00401706.1962.10490022
+Algorithms are independently implemented from mathematical definitions and cited specifications; external libraries may be reference oracles only. VM, native, benchmark, documentation and portability evidence are distinguished. No release or version is claimed to be complete while a required verification gate is outstanding. No intermediate GitHub commits: each 20-milestone batch is validated and published as one commit.
 
-See [ROADMAP.md](ROADMAP.md) for the original implementation policy and release gates. Next: statistics, elementary probability and time series.

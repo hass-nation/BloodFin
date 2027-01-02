@@ -1,0 +1,176 @@
+namespace bloodfin.time
+
+priv fn same_date(d:Date,y:u64,m:u64,day:u64)->bool{d.year()==y && d.month()==m && d.day()==day}
+priv fn result_date(r:Result<Date,DateError>,y:u64,m:u64,d:u64)->bool{
+    match r{.Ok(v)=>same_date(v,y,m,d),.Err(_)=>false}
+}
+priv fn date_near(a:f64,b:f64)->bool{(a-b).abs()<=1e-12}
+
+test "Gregorian leap years and validation across centuries" {
+    assert leap_year(2000)
+    assert !leap_year(1900)
+    assert leap_year(2024)
+    assert !leap_year(2100)
+    assert Date.new(1900,2,29) is .Err(.InvalidDate)
+    assert result_date(Date.new(2000,2,29),2000,2,29)
+    assert Date.new(2024,4,31) is .Err(.InvalidDate)
+    assert Date.new(0,1,1) is .Err(.InvalidDate)
+    assert Date.new(10000,1,1) is .Err(.InvalidDate)
+}
+
+test "ordinal reference epochs and supported bounds" {
+    let .Ok(d)=Date.new(1970,1,1) else{assert false
+        return}
+    assert d.ordinal()==719162
+    assert d.weekday()==3
+    assert result_date(Date.from_ordinal(0),1,1,1)
+    assert result_date(Date.from_ordinal(3652058),9999,12,31)
+    assert Date.from_ordinal(3652059) is .Err(.OutOfRange)
+}
+
+test "ordinal roundtrips across complete 400-year Gregorian cycle" {
+    let .Ok(start)=Date.new(2000,1,1) else{assert false
+        return}
+    for i in 0..=146097u64{
+        if i%13==0 || i==146097{
+            let .Ok(d)=Date.from_ordinal(start.ordinal()+i) else{assert false
+                return}
+            assert d.ordinal()==start.ordinal()+i
+            assert d.weekday()==(start.weekday()+i)%7
+        }
+    }
+    assert result_date(start.add_days(146097),2400,1,1)
+}
+
+test "day arithmetic leap boundaries and extreme offsets" {
+    let .Ok(d)=Date.new(2024,2,28) else{assert false
+        return}
+    assert result_date(d.add_days(1),2024,2,29)
+    assert result_date(d.add_days(2),2024,3,1)
+    assert result_date(d.add_days(-1),2024,2,27)
+    assert d.add_days(9223372036854775807i64) is .Err(.OutOfRange)
+    let .Ok(a)=Date.new(1,1,1) else{assert false
+        return}
+    assert a.add_days(-1) is .Err(.OutOfRange)
+}
+
+test "month arithmetic clamping and preserve end-of-month" {
+    let .Ok(d)=Date.new(2024,2,29) else{assert false
+        return}
+    assert result_date(d.add_months(1,true),2024,3,31)
+    assert result_date(d.add_months(1,false),2024,3,29)
+    assert result_date(d.add_months(-1,true),2024,1,31)
+    assert result_date(d.add_months(12,true),2025,2,28)
+    assert d.add_months(9223372036854775807i64,true) is .Err(.OutOfRange)
+}
+
+test "actual day counts and split ACT ACT over leap boundary" {
+    let .Ok(a)=Date.new(2023,12,31) else{assert false
+        return}
+    let .Ok(b)=Date.new(2024,1,2) else{assert false
+        return}
+    assert days_between(a,b)==2
+    assert days_between(b,a) == -2
+    assert date_near(year_fraction(a,b,.Act360),2.0/360.0)
+    assert date_near(year_fraction(a,b,.Act365Fixed),2.0/365.0)
+    assert date_near(year_fraction(a,b,.ActActISDA),1.0/365.0+1.0/366.0)
+    assert date_near(year_fraction(b,a,.ActActISDA),-(1.0/365.0+1.0/366.0))
+}
+
+test "thirty day count named variants on February end" {
+    let .Ok(a)=Date.new(2024,2,29) else{assert false
+        return}
+    let .Ok(b)=Date.new(2024,3,31) else{assert false
+        return}
+    assert date_near(year_fraction(a,b,.ThirtyUS360),30.0/360.0)
+    assert date_near(year_fraction(a,b,.ThirtyE360),31.0/360.0)
+    assert date_near(year_fraction(b,a,.ThirtyUS360),-30.0/360.0)
+    assert date_near(year_fraction(a,a,.ThirtyUS360),0.0)
+}
+
+test "calendar weekends and business day adjustment conventions" {
+    let c=Calendar.weekends_only()
+    let .Ok(a)=Date.new(2024,8,31) else{assert false
+        return}
+    let .Ok(b)=Date.new(2024,9,1) else{assert false
+        return}
+    assert a.weekday()==5
+    assert !c.is_business_day(a)
+    assert result_date(c.adjust(a,.Following),2024,9,2)
+    assert result_date(c.adjust(a,.ModifiedFollowing),2024,8,30)
+    assert result_date(c.adjust(b,.Preceding),2024,8,30)
+    assert result_date(c.adjust(b,.ModifiedPreceding),2024,9,2)
+    assert result_date(c.adjust(b,.Unadjusted),2024,9,1)
+}
+
+test "calendar explicit holiday checks and ordering" {
+    let .Ok(h)=Date.new(2024,9,2) else{assert false
+        return}
+    let .Ok(k)=Date.new(2024,9,3) else{assert false
+        return}
+    let holidays:[Date;2]=[h,k]
+    let dup:[Date;2]=[h,h]
+    let reversed:[Date;2]=[k,h]
+    assert Calendar.new(dup) is .Err(.InvalidCalendar)
+    assert Calendar.new(reversed) is .Err(.InvalidCalendar)
+    let .Ok(c)=Calendar.new(holidays) else{assert false
+        return}
+    assert !c.is_business_day(h)
+    assert result_date(c.adjust(h,.Following),2024,9,4)
+}
+
+test "anchored coupon schedule preserves EOM without drifting" {
+    let .Ok(a)=Date.new(2024,2,29) else{assert false
+        return}
+    let .Ok(b)=Date.new(2024,5,31) else{assert false
+        return}
+    let c=Calendar.weekends_only()
+    let cfg=ScheduleConfig{tenor_months:1,preserve_eom:true,stub:.NoStub,adjustment:.Unadjusted,day_count:.Act360}
+    let .Ok(s)=coupon_schedule(a,b,c,cfg) else{assert false
+        return}
+    assert s.len()==3
+    assert same_date(s[0].end,2024,3,31)
+    assert same_date(s[1].end,2024,4,30)
+    assert same_date(s[2].end,2024,5,31)
+    assert date_near(s[0].accrual,31.0/360.0)
+    assert date_near(s[1].accrual,30.0/360.0)
+}
+
+test "coupon short back and short front explicit stubs" {
+    let .Ok(a)=Date.new(2024,1,15) else{assert false
+        return}
+    let .Ok(b)=Date.new(2024,8,10) else{assert false
+        return}
+    let c=Calendar.weekends_only()
+    let cfg=ScheduleConfig{tenor_months:3,preserve_eom:false,stub:.ShortBack,adjustment:.Unadjusted,day_count:.Act365Fixed}
+    let .Ok(back)=coupon_schedule(a,b,c,cfg) else{assert false
+        return}
+    assert back.len()==3
+    assert same_date(back[0].end,2024,4,15)
+    assert same_date(back[1].end,2024,7,15)
+    assert same_date(back[2].end,2024,8,10)
+    let frontcfg=ScheduleConfig{tenor_months:3,preserve_eom:false,stub:.ShortFront,adjustment:.Unadjusted,day_count:.Act365Fixed}
+    let .Ok(front)=coupon_schedule(a,b,c,frontcfg) else{assert false
+        return}
+    assert front.len()==3
+    assert same_date(front[0].end,2024,2,10)
+    assert same_date(front[1].end,2024,5,10)
+    assert same_date(front[2].end,2024,8,10)
+    let nocfg=ScheduleConfig{tenor_months:3,preserve_eom:false,stub:.NoStub,adjustment:.Unadjusted,day_count:.Act365Fixed}
+    assert coupon_schedule(a,b,c,nocfg) is .Err(.InvalidSchedule)
+}
+
+test "coupon accrual date separate from adjusted payment date" {
+    let .Ok(a)=Date.new(2024,7,31) else{assert false
+        return}
+    let .Ok(b)=Date.new(2024,8,31) else{assert false
+        return}
+    let c=Calendar.weekends_only()
+    let cfg=ScheduleConfig{tenor_months:1,preserve_eom:true,stub:.NoStub,adjustment:.ModifiedFollowing,day_count:.Act360}
+    let .Ok(s)=coupon_schedule(a,b,c,cfg) else{assert false
+        return}
+    assert s.len()==1
+    assert same_date(s[0].end,2024,8,31)
+    assert same_date(s[0].payment,2024,8,30)
+    assert date_near(s[0].accrual,31.0/360.0)
+}

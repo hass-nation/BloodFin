@@ -1,0 +1,103 @@
+namespace bloodfin.montecarlo
+
+@derive(Copy)
+pub enum Payoff{European,ArithmeticAsian}
+@derive(Copy)
+pub enum VarianceReduction{Plain,Antithetic,Control,AntitheticControl}
+@derive(Copy)
+pub enum MonteError{InvalidContract,InvalidConfig,NonFinite,DegenerateControl}
+@derive(Copy)
+pub struct Config{
+    pub seed:u64,pub observations:u64,pub steps:u64,pub pilot:u64,pub method:VarianceReduction,
+}
+@derive(Copy)
+pub struct Report{
+    pub price:f64,pub standard_error:f64,pub ci_low:f64,pub ci_high:f64,
+    pub raw_price:f64,pub raw_standard_error:f64,pub beta:f64,pub observations:u64,pub simulated_paths:u64,pub pilot_paths:u64,
+}
+priv fn anti(m:VarianceReduction)->bool{m is .Antithetic || m is .AntitheticControl}
+priv fn control(m:VarianceReduction)->bool{m is .Control || m is .AntitheticControl}
+priv fn value(side:bloodfin.pricing.Side,s:f64,k:f64)->f64{match side{.Call=>(s-k).max(0.0),.Put=>(k-s).max(0.0)}}
+
+// One independent observation (one path or average of an antithetic pair).
+// Control X is discounted terminal underlying, known expectation S0 exp(-qT).
+priv fn sample(mut rng:bloodfin.stochastic.Random,p:bloodfin.pricing.European,side:bloodfin.pricing.Side,payoff:Payoff,steps:u64,pair:bool,discount:f64)->Option<(f64,f64)>{
+    let dt=p.years/steps.to_f64()
+    let proc=bloodfin.stochastic.GBM{drift:p.rate-p.dividend,volatility:p.volatility}
+    let s1=p.spot
+    let s2=p.spot
+    let a1=bloodfin.numerics.Sum.new()
+    let a2=bloodfin.numerics.Sum.new()
+    for i in 0..steps{
+        let z=rng.normal()
+        let .Ok(x)=proc.step(s1,dt,z)else{return .None}
+        s1=x
+        if payoff is .ArithmeticAsian && !a1.add(s1/steps.to_f64()){return .None}
+        if pair{
+            let .Ok(y)=proc.step(s2,dt,-z)else{return .None}
+            s2=y
+            if payoff is .ArithmeticAsian && !a2.add(s2/steps.to_f64()){return .None}
+        }
+    }
+    let underlying1=if payoff is .European{s1}else{match a1.value(){.Ok(v)=>v,.Err(_)=>return .None}}
+    let y1=discount*value(side,underlying1,p.strike)
+    let x1=discount*s1
+    let y=y1
+    let x=x1
+    if pair{
+        let underlying2=if payoff is .European{s2}else{match a2.value(){.Ok(v)=>v,.Err(_)=>return .None}}
+        y=0.5*y1+0.5*discount*value(side,underlying2,p.strike)
+        x=0.5*x1+0.5*discount*s2
+    }
+    if !y.is_finite() || !x.is_finite(){return .None}
+    .Some((y,x))
+}
+// Fit beta on a disjoint block of the same deterministic stream, then hold it
+// fixed for all estimate observations. The reported SE uses observation units.
+pub fn price(side:bloodfin.pricing.Side,p:bloodfin.pricing.European,payoff:Payoff,cfg:Config)->Result<Report,MonteError>{
+    if !(p.spot>0.0 && p.strike>0.0 && p.years>=0.0 && p.volatility>=0.0) ||
+        !p.spot.is_finite() || !p.strike.is_finite() || !p.years.is_finite() || !p.volatility.is_finite() ||
+        !p.rate.is_finite() || !p.dividend.is_finite(){return .Err(.InvalidContract)}
+    if cfg.observations<2 || cfg.observations>1000000 || cfg.steps==0 || cfg.steps>10000 ||
+        cfg.pilot>1000000 || (control(cfg.method) && cfg.pilot<2) ||
+        (!control(cfg.method) && cfg.pilot!=0){return .Err(.InvalidConfig)}
+    let steps=if payoff is .European{1}else{cfg.steps}
+    let factor:u64=if anti(cfg.method){2}else{1}
+    if (cfg.observations+cfg.pilot)*steps*factor>100000000{return .Err(.InvalidConfig)}
+    let disc=(-p.rate*p.years).exp()
+    let known=p.spot*(-p.dividend*p.years).exp()
+    if !disc.is_finite() || disc<=0.0 || !known.is_finite() || known<=0.0{return .Err(.NonFinite)}
+    let rng=bloodfin.stochastic.Random.seed(cfg.seed)
+    let beta=0.0
+    if control(cfg.method) && p.volatility>0.0 && p.years>0.0{
+        let cov=bloodfin.stats.RunningCovariance.new()
+        let xm=bloodfin.stats.RunningMoments.new()
+        for i in 0..cfg.pilot{
+            let .Some((y,x))=sample(mut rng,p,side,payoff,steps,anti(cfg.method),disc)else{return .Err(.NonFinite)}
+            if cov.push(x,y) is .Err(_) || xm.push(x) is .Err(_){return .Err(.NonFinite)}
+        }
+        let .Ok(c)=cov.summary()else{return .Err(.NonFinite)}
+        let .Ok(m)=xm.summary()else{return .Err(.NonFinite)}
+        if m.population_variance<=0.0{return .Err(.DegenerateControl)}
+        beta=c.population_covariance/m.population_variance
+        if !beta.is_finite(){return .Err(.NonFinite)}
+    }
+    let raw=bloodfin.stats.RunningMoments.new()
+    let corrected=bloodfin.stats.RunningMoments.new()
+    for i in 0..cfg.observations{
+        let .Some((y,x))=sample(mut rng,p,side,payoff,steps,anti(cfg.method),disc)else{return .Err(.NonFinite)}
+        let z=y-beta*(x-known)
+        if raw.push(y) is .Err(_) || corrected.push(z) is .Err(_){return .Err(.NonFinite)}
+    }
+    let .Ok(a)=raw.summary()else{return .Err(.NonFinite)}
+    let .Ok(b)=corrected.summary()else{return .Err(.NonFinite)}
+    let .Some(va)=a.sample_variance else{return .Err(.NonFinite)}
+    let .Some(vb)=b.sample_variance else{return .Err(.NonFinite)}
+    let se=(vb/cfg.observations.to_f64()).sqrt()
+    let raw_se=(va/cfg.observations.to_f64()).sqrt()
+    let lo=b.mean-1.959963984540054*se
+    let hi=b.mean+1.959963984540054*se
+    if !lo.is_finite() || !hi.is_finite() || !raw_se.is_finite(){return .Err(.NonFinite)}
+    .Ok(Report{price:b.mean,standard_error:se,ci_low:lo,ci_high:hi,raw_price:a.mean,raw_standard_error:raw_se,beta,observations:cfg.observations,simulated_paths:cfg.observations*factor,pilot_paths:if control(cfg.method) && p.volatility>0.0 && p.years>0.0{cfg.pilot*factor}else{0}})
+}
+

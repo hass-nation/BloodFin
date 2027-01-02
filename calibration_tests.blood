@@ -1,0 +1,55 @@
+namespace bloodfin.calibration
+priv fn fit_contract(k:f64,t:f64)->bloodfin.pricing.European{
+    bloodfin.pricing.European{spot:100.0,strike:k,years:t,rate:0.04,dividend:0.015,volatility:0.27}
+}
+priv fn fit_config()->Config{
+    Config{min_vol:0.0,max_vol:1.0,grid_intervals:30,vol_tolerance:1e-9,max_iterations:150,rmse_tolerance:1e-6}
+}
+priv fn make_quote(side:bloodfin.pricing.Side,p:bloodfin.pricing.European,w:f64)->Quote{
+    Quote{side,contract:p,market_price:bloodfin.pricing.price(side,p)?? -1.0,weight:w}
+}
+test "synthetic flat volatility calibration across strikes maturities and option sides"{
+    let q=[make_quote(.Call,fit_contract(90.0,0.5),1.0),make_quote(.Put,fit_contract(100.0,1.0),2.0),make_quote(.Call,fit_contract(120.0,2.0),1.0)]
+    let .Ok(r)=fit_flat_vol(q,fit_config())else{assert false
+        return}
+    assert (r.volatility-0.27).abs()<1e-8
+    assert r.search_status is .Converged && r.residual_met
+    assert r.residuals.len()==3 && r.max_abs_error<1e-6
+    assert !r.at_boundary && r.evaluations>30
+}
+test "inconsistent quote smile cannot be labelled residual success"{
+    let p=fit_contract(100.0,1.0)
+    let q=[make_quote(.Call,bloodfin.pricing.European{volatility:0.15,..p},1.0),make_quote(.Call,bloodfin.pricing.European{volatility:0.35,..p},1.0)]
+    let .Ok(r)=fit_flat_vol(q,fit_config())else{assert false
+        return}
+    assert r.search_status is .Converged && !r.residual_met
+    assert r.volatility>0.15 && r.volatility<0.35
+    assert r.rmse>1.0
+    assert (r.residuals[0].error+r.residuals[1].error).abs()<1e-6
+}
+test "calibration boundary and weight scale invariance"{
+    let p=fit_contract(100.0,1.0)
+    let q=[make_quote(.Call,p,1.0)]
+    let .Ok(r)=fit_flat_vol(q,Config{max_vol:0.2,..fit_config()})else{assert false
+        return}
+    assert r.at_boundary && r.volatility==0.2 && !r.residual_met
+    let .Ok(s)=fit_flat_vol([make_quote(.Call,p,1e200)],fit_config())else{assert false
+        return}
+    assert (s.volatility-0.27).abs()<1e-8
+}
+test "invalid no arbitrage price and expiry"{
+    let p=fit_contract(100.0,1.0)
+    let q=make_quote(.Call,p,1.0)
+    assert fit_flat_vol([Quote{market_price:500.0,..q}],fit_config()) is .Err(.InvalidQuote)
+    assert fit_flat_vol([Quote{market_price:-1.0,..q}],fit_config()) is .Err(.InvalidQuote)
+    assert fit_flat_vol([Quote{weight:0.0,..q}],fit_config()) is .Err(.InvalidQuote)
+    assert fit_flat_vol([make_quote(.Call,fit_contract(100.0,0.0),1.0)],fit_config()) is .Err(.InvalidQuote)
+    assert fit_flat_vol([q],Config{grid_intervals:1,..fit_config()}) is .Err(.InvalidConfig)
+}
+test "iteration limit distinguished from fit quality"{
+    let q=[make_quote(.Call,fit_contract(100.0,1.0),1.0)]
+    let .Ok(r)=fit_flat_vol(q,Config{max_iterations:1,vol_tolerance:1e-14,..fit_config()})else{assert false
+        return}
+    assert r.search_status is .IterationLimit
+    assert !r.residual_met
+}

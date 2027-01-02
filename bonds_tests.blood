@@ -1,0 +1,171 @@
+namespace bloodfin.fixedincome
+
+priv fn bond_near(a:f64,b:f64,tol:f64)->bool{(a-b).abs()<=tol}
+priv fn terms_for(a:bloodfin.time.Date,z:bloodfin.time.Date,face:f64,coupon:f64,frequency:u64)->BondTerms{
+    BondTerms{face,annual_coupon:coupon,issue:a,maturity:z,frequency,
+        day_count:.ThirtyE360,stub:.NoStub,preserve_eom:false,convention:.Unadjusted}
+}
+
+test "fixed rate semiannual par bond at matching yield"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(z)=bloodfin.time.Date.new(2026,1,1)else{assert false
+        return}
+    let c=bloodfin.time.Calendar.weekends_only()
+    let .Ok(b)=fixed_rate(terms_for(a,z,100.0,0.06,2),c)else{assert false
+        return}
+    let cf=b.cashflows()
+    assert cf.len()==4
+    assert bond_near(cf[0].amount,3.0,1e-12)
+    assert bond_near(cf[3].amount,103.0,1e-12)
+    let .Ok(m)=b.metrics(a,0.06)else{assert false
+        return}
+    assert bond_near(m.dirty,100.0,1e-10)
+    assert bond_near(m.clean,100.0,1e-10)
+    assert m.accrued==0.0
+}
+
+test "zero coupon price duration and convexity analytical"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(z)=bloodfin.time.Date.new(2026,1,1)else{assert false
+        return}
+    let c=bloodfin.time.Calendar.weekends_only()
+    let .Ok(b)=fixed_rate(terms_for(a,z,100.0,0.0,1),c)else{assert false
+        return}
+    let .Ok(m)=b.metrics(a,0.05)else{assert false
+        return}
+    assert bond_near(m.dirty,100.0/(1.05*1.05),1e-10)
+    assert bond_near(m.macaulay,2.0,1e-12)
+    assert bond_near(m.modified,2.0/1.05,1e-12)
+    assert bond_near(m.convexity,6.0/(1.05*1.05),1e-12)
+}
+
+test "accrued clean dirty identity and coupon payment exclusion"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(z)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(s)=bloodfin.time.Date.new(2024,4,1)else{assert false
+        return}
+    let .Ok(coupon)=bloodfin.time.Date.new(2024,7,1)else{assert false
+        return}
+    let c=bloodfin.time.Calendar.weekends_only()
+    let .Ok(b)=fixed_rate(terms_for(a,z,100.0,0.06,2),c)else{assert false
+        return}
+    let .Ok(m)=b.metrics(s,0.05)else{assert false
+        return}
+    assert bond_near(m.accrued,1.5,1e-12)
+    assert bond_near(m.clean+m.accrued,m.dirty,1e-12)
+    let .Ok(p)=b.metrics(coupon,0.05)else{assert false
+        return}
+    assert p.accrued==0.0
+    assert bond_near(p.dirty,103.0/1.025,1e-10)
+}
+
+test "price yield roundtrip for negative zero and positive yields"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(z)=bloodfin.time.Date.new(2029,1,1)else{assert false
+        return}
+    let .Ok(s)=bloodfin.time.Date.new(2024,3,15)else{assert false
+        return}
+    let c=bloodfin.time.Calendar.weekends_only()
+    let .Ok(b)=fixed_rate(terms_for(a,z,100.0,0.04,2),c)else{assert false
+        return}
+    let ys:[f64;5]=[-0.02,0.0,0.03,0.08,0.2]
+    for y in ys{
+        let .Ok(p)=b.metrics(s,y)else{assert false
+            return}
+        let .Ok(r)=b.yield_from_dirty(s,p.dirty,-0.1,0.5,1e-10)else{assert false
+            return}
+        assert bond_near(r.yield_value,y,1e-11)
+        assert r.price_residual.abs()<=1e-10
+        let .Ok(k)=b.yield_from_clean(s,p.clean,-0.1,0.5,1e-10)else{assert false
+            return}
+        assert bond_near(k.yield_value,y,1e-11)
+    }
+}
+
+test "bond duration and convexity agree with finite differences"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(z)=bloodfin.time.Date.new(2034,1,1)else{assert false
+        return}
+    let c=bloodfin.time.Calendar.weekends_only()
+    let .Ok(b)=fixed_rate(terms_for(a,z,100.0,0.05,2),c)else{assert false
+        return}
+    let y=0.04
+    let h=1e-4
+    let .Ok(p)=b.metrics(a,y)else{assert false
+        return}
+    let .Ok(up)=b.metrics(a,y+h)else{assert false
+        return}
+    let .Ok(down)=b.metrics(a,y-h)else{assert false
+        return}
+    assert up.dirty<p.dirty && p.dirty<down.dirty
+    let moddur=-(up.dirty-down.dirty)/(2.0*h*p.dirty)
+    let conv=(up.dirty-2.0*p.dirty+down.dirty)/(h*h*p.dirty)
+    assert bond_near(p.modified,moddur,1e-5)
+    assert bond_near(p.convexity,conv,1e-4)
+}
+
+test "zero yield undiscounted cashflows negative yields supported"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(z)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let c=bloodfin.time.Calendar.weekends_only()
+    let .Ok(b)=fixed_rate(terms_for(a,z,100.0,0.06,2),c)else{assert false
+        return}
+    let .Ok(p)=b.metrics(a,0.0)else{assert false
+        return}
+    let .Ok(q)=b.metrics(a,-0.02)else{assert false
+        return}
+    assert bond_near(p.dirty,106.0,1e-12)
+    assert q.dirty>p.dirty
+    assert b.metrics(a,-2.0) is .Err(.InvalidYield)
+}
+
+test "short back stub coupon actual accrual policy"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(z)=bloodfin.time.Date.new(2024,10,1)else{assert false
+        return}
+    let c=bloodfin.time.Calendar.weekends_only()
+    let t=terms_for(a,z,100.0,0.08,2)
+    let spec=BondTerms{stub:.ShortBack,..t}
+    let .Ok(b)=fixed_rate(spec,c)else{assert false
+        return}
+    let flows=b.cashflows()
+    assert flows.len()==2
+    assert bond_near(flows[0].amount,4.0,1e-12)
+    assert bond_near(flows[1].amount,102.0,1e-12)
+}
+
+test "bond validates terms settlement and yield bracket"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(z)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let c=bloodfin.time.Calendar.weekends_only()
+    assert fixed_rate(terms_for(a,z,0.0,0.06,2),c) is .Err(.InvalidTerms)
+    assert fixed_rate(terms_for(a,z,100.0,-0.06,2),c) is .Err(.InvalidTerms)
+    assert fixed_rate(terms_for(a,z,100.0,0.06,5),c) is .Err(.InvalidTerms)
+    let .Ok(b)=fixed_rate(terms_for(a,z,100.0,0.06,2),c)else{assert false
+        return}
+    assert b.metrics(z,0.04) is .Err(.InvalidSettlement)
+    assert b.yield_from_dirty(a,100.0,0.5,1.0,1e-10) is .Err(.InvalidBracket)
+    assert b.yield_from_dirty(a,0.0,-0.1,0.5,1e-10) is .Err(.InvalidPrice)
+}
+
+test "explicit discount factor and invalid parameters"{
+    let .Ok(d)=discount_factor(0.05,2,2.0)else{assert false
+        return}
+    assert bond_near(d,1.0/(1.025*1.025*1.025*1.025),1e-12)
+    assert discount_factor(0.05,0,1.0) is .Err(.InvalidYield)
+    assert discount_factor(0.05,2,-1.0) is .Err(.InvalidTerms)
+    let .Ok(z)=discount_factor(-0.01,2,0.0)else{assert false
+        return}
+    assert z==1.0
+}

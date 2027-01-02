@@ -1,0 +1,87 @@
+namespace bloodfin.portfolio
+priv fn near_port(a:f64,b:f64,tol:f64)->bool{(a-b).abs()<=tol}
+test "simplex projection direct KKT fixture"{
+    let .Ok(w)=project([0.8f64,0.4,-0.1],[0.0f64,0.0,0.0],[1.0f64,1.0,1.0])else{assert false
+        return}
+    assert near_port(w[0],0.7,1e-12)
+    assert near_port(w[1],0.3,1e-12)
+    assert w[2]==0.0
+}
+test "bounded simplex projection fixes active caps"{
+    let .Ok(w)=project([3.0f64,1.0,0.0],[0.0f64,0.0,0.2],[0.5f64,0.8,0.7])else{assert false
+        return}
+    assert near_port(w[0],0.5,1e-12)
+    assert near_port(w[1],0.3,1e-12)
+    assert near_port(w[2],0.2,1e-12)
+}
+test "two-asset analytic optimal allocation"{
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[0.04f64,0.0,0.0,0.09])else{assert false
+        return}
+    let .Ok(s)=optimize(c,[0.06f64,0.1],[0.0f64,0.0],[1.0f64,1.0],Config{risk_aversion:2.0,tolerance:1e-10,max_iterations:1000})else{assert false
+        return}
+    // w1 = (mu1-mu2 + lambda*c22)/(lambda*(c11+c22)).
+    let exact=(-0.04+2.0*0.09)/(2.0*0.13)
+    assert s.status is .Converged
+    assert near_port(s.weights[0],exact,1e-8)
+    assert near_port(s.weights[1],1.0-exact,1e-8)
+    assert near_port(s.variance,0.04*exact*exact+0.09*(1.0-exact)*(1.0-exact),1e-9)
+}
+test "binding box constraint and fixed weights"{
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[0.04f64,0.0,0.0,0.09])else{assert false
+        return}
+    let cfg=Config{risk_aversion:2.0,tolerance:1e-10,max_iterations:1000}
+    let .Ok(s)=optimize(c,[0.06f64,0.1],[0.0f64,0.0],[0.3f64,1.0],cfg)else{assert false
+        return}
+    assert s.status is .Converged
+    assert near_port(s.weights[0],0.3,1e-12)
+    assert near_port(s.weights[1],0.7,1e-12)
+    let .Ok(t)=optimize(c,[0.06f64,0.1],[0.3f64,0.7],[0.3f64,0.7],cfg)else{assert false
+        return}
+    assert t.status is .Converged && near_port(t.weights[0],0.3,1e-12)
+}
+test "efficient frontier return and variance fall with risk aversion"{
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[0.04f64,0.0,0.0,0.09])else{assert false
+        return}
+    let .Ok(f)=efficient_frontier(c,[0.06f64,0.1],[0.0f64,0.0],[1.0f64,1.0],[0.5f64,2.0,8.0],1e-10,1000)else{assert false
+        return}
+    assert f.len()==3
+    for s in f{assert s.status is .Converged}
+    assert f[0].expected_return>f[1].expected_return && f[1].expected_return>f[2].expected_return
+    assert f[0].variance>f[1].variance && f[1].variance>f[2].variance
+}
+test "iteration budget does not imply convergence"{
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[0.04f64,0.0,0.0,0.09])else{assert false
+        return}
+    let .Ok(s)=optimize(c,[0.06f64,0.1],[0.0f64,0.0],[1.0f64,1.0],Config{risk_aversion:2.0,tolerance:1e-15,max_iterations:1})else{assert false
+        return}
+    assert s.status is .IterationLimit
+    assert s.stationarity>1e-15 && s.iterations==1
+    assert near_port(s.weights[0]+s.weights[1],1.0,1e-12)
+}
+test "refuse infeasible constraints and indefinite covariance"{
+    assert project([0.3f64,0.7],[0.0f64,0.0],[0.2f64,0.6]) is .Err(.Infeasible)
+    assert project([0.3f64,0.7],[0.6f64,0.6],[1.0f64,1.0]) is .Err(.Infeasible)
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[1.0f64,2.0,2.0,1.0])else{assert false
+        return}
+    assert optimize(c,[0.1f64,0.2],[0.0f64,0.0],[1.0f64,1.0],Config{risk_aversion:1.0,tolerance:1e-7,max_iterations:10}) is .Err(.InvalidCovariance)
+}
+test "three-asset optimum dominates independently enumerated feasible grid"{
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(3,3,[0.04f64,0.01,0.005,0.01,0.09,0.02,0.005,0.02,0.06])else{assert false
+        return}
+    let mu=[0.06f64,0.09,0.08]
+    let .Ok(s)=optimize(c,mu,[0.1f64,0.0,0.0],[0.6f64,0.8,0.8],Config{risk_aversion:3.0,tolerance:1e-10,max_iterations:1000})else{assert false
+        return}
+    assert s.status is .Converged
+    assert near_port(s.weights[0]+s.weights[1]+s.weights[2],1.0,1e-12)
+    for i in 10..=60{
+        for j in 0..=80{
+            if i+j>100 || 100-i-j>80{continue}
+            let x=i.to_f64()/100.0
+            let y=j.to_f64()/100.0
+            let z=1.0-x-y
+            let v=0.04*x*x+0.09*y*y+0.06*z*z+0.02*x*y+0.01*x*z+0.04*y*z
+            let ret=0.06*x+0.09*y+0.08*z
+            assert s.objective<=1.5*v-ret+1e-10
+        }
+    }
+}

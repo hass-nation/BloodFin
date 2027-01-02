@@ -1,0 +1,84 @@
+namespace bloodfin.calibration
+
+@derive(Copy)
+pub enum CalibrationError{InvalidInput,InvalidQuote,InvalidConfig,NonFinite,SearchFailure}
+@derive(Copy)
+pub struct Quote{pub side:bloodfin.pricing.Side,pub contract:bloodfin.pricing.European,pub market_price:f64,pub weight:f64}
+@derive(Copy)
+pub struct Config{pub min_vol:f64,pub max_vol:f64,pub grid_intervals:u64,pub vol_tolerance:f64,pub max_iterations:u64,pub rmse_tolerance:f64}
+@derive(Copy)
+pub struct Residual{pub market_price:f64,pub model_price:f64,pub error:f64,pub weight:f64}
+pub struct Report{
+    pub volatility:f64,pub rmse:f64,pub max_abs_error:f64,pub residuals:Vec<Residual>,
+    pub search_status:bloodfin.numerics.SearchStatus,pub residual_met:bool,pub at_boundary:bool,pub evaluations:u64,
+}
+priv fn quote_valid(q:Quote)->bool{
+    let p=q.contract
+    if !p.years.is_finite() || p.years<=0.0 || !q.market_price.is_finite() || !q.weight.is_finite() || q.weight<=0.0{return false}
+    let base=bloodfin.pricing.European{volatility:0.0,..p}
+    let .Some(lower)=bloodfin.pricing.price(q.side,base)else{return false}
+    let upper=match q.side{.Call=>p.spot*(-p.dividend*p.years).exp(),.Put=>p.strike*(-p.rate*p.years).exp()}
+    upper.is_finite() && q.market_price>=lower && q.market_price<upper
+}
+priv fn objective(quotes:[Quote],sigma:f64,max_weight:f64,total:f64)->Option<f64>{
+    let s=bloodfin.numerics.Sum.new()
+    for q in quotes{
+        let .Some(v)=bloodfin.pricing.price(q.side,bloodfin.pricing.European{volatility:sigma,..q.contract})else{return .None}
+        let e=v-q.market_price
+        let w=(q.weight/max_weight)/total
+        // Scale by sqrt(weight) before squaring to reduce overflow.
+        let r=e*w.sqrt()
+        if !s.add(r*r){return .None}
+    }
+    match s.value(){.Ok(v) if v>=0.0=>.Some(v),_=>.None}
+}
+// Bounded grid scan followed by local golden-section refinement around the
+// best grid point. Not a globally certified minimiser for arbitrary quotes.
+pub fn fit_flat_vol(quotes:[Quote],cfg:Config)->Result<Report,CalibrationError>{
+    if quotes.len()==0 || quotes.len()>100000{return .Err(.InvalidInput)}
+    if !cfg.min_vol.is_finite() || cfg.min_vol<0.0 || !cfg.max_vol.is_finite() || cfg.max_vol<=cfg.min_vol ||
+        cfg.grid_intervals<2 || cfg.grid_intervals>10000 || !cfg.vol_tolerance.is_finite() || cfg.vol_tolerance<=0.0 ||
+        cfg.max_iterations==0 || cfg.max_iterations>10000 || !cfg.rmse_tolerance.is_finite() || cfg.rmse_tolerance<0.0 ||
+        quotes.len()*(cfg.grid_intervals+cfg.max_iterations)>100000000{return .Err(.InvalidConfig)}
+    let max_weight=0.0f64
+    for q in quotes{
+        if !quote_valid(q){return .Err(.InvalidQuote)}
+        max_weight=max_weight.max(q.weight)
+    }
+    let s=bloodfin.numerics.Sum.new()
+    for q in quotes{
+        let w=q.weight/max_weight
+        if w<=0.0 || !s.add(w){return .Err(.NonFinite)}
+    }
+    let .Ok(total)=s.value()else{return .Err(.NonFinite)}
+    let best_index:u64=0
+    let best_vol=cfg.min_vol
+    let .Some(initial)=objective(quotes,best_vol,max_weight,total)else{return .Err(.NonFinite)}
+    let best=initial
+    for i in 1..=cfg.grid_intervals{
+        let sigma=cfg.min_vol+(cfg.max_vol-cfg.min_vol)*(i.to_f64()/cfg.grid_intervals.to_f64())
+        let .Some(v)=objective(quotes,sigma,max_weight,total)else{return .Err(.NonFinite)}
+        if v<best{best=v
+            best_index=i
+            best_vol=sigma}
+    }
+    let a=if best_index==0{0}else{best_index-1}
+    let b=if best_index==cfg.grid_intervals{cfg.grid_intervals}else{best_index+1}
+    let lo=cfg.min_vol+(cfg.max_vol-cfg.min_vol)*(a.to_f64()/cfg.grid_intervals.to_f64())
+    let hi=cfg.min_vol+(cfg.max_vol-cfg.min_vol)*(b.to_f64()/cfg.grid_intervals.to_f64())
+    let mc=bloodfin.numerics.MinConfig{x_tol:cfg.vol_tolerance,max_iter:cfg.max_iterations}
+    let .Ok(r)=bloodfin.numerics.minimize(lo,hi,mc) {sigma=>objective(quotes,sigma,max_weight,total)}else{return .Err(.SearchFailure)}
+    if r.value<best{best=r.value
+        best_vol=r.x}
+    let residuals=Vec.new<Residual>()
+    let max_error=0.0f64
+    for q in quotes{
+        let .Some(v)=bloodfin.pricing.price(q.side,bloodfin.pricing.European{volatility:best_vol,..q.contract})else{return .Err(.NonFinite)}
+        let e=v-q.market_price
+        max_error=max_error.max(e.abs())
+        residuals.push(Residual{market_price:q.market_price,model_price:v,error:e,weight:q.weight})
+    }
+    let rmse=best.sqrt()
+    .Ok(Report{volatility:best_vol,rmse,max_abs_error:max_error,residuals,search_status:r.status,residual_met:rmse<=cfg.rmse_tolerance,
+        at_boundary:best_vol==cfg.min_vol || best_vol==cfg.max_vol,evaluations:cfg.grid_intervals+1+r.evaluations})
+}

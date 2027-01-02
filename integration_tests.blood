@@ -1,0 +1,81 @@
+namespace bloodfin.integration
+
+priv fn near_integration(a:f64,b:f64,tol:f64)->bool{(a-b).abs()<=tol}
+
+test "bond yield discount curve and prospective par swap cross-check"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(d2)=bloodfin.time.Date.new(2026,1,1)else{assert false
+        return}
+    let .Ok(b)=bloodfin.fixedincome.fixed_rate(bloodfin.fixedincome.BondTerms{face:100.0,annual_coupon:0.05,issue:a,maturity:d2,frequency:1,day_count:.ThirtyE360,stub:.NoStub,preserve_eom:false,convention:.Unadjusted},bloodfin.time.Calendar.weekends_only())else{assert false
+        return}
+    let .Ok(c)=bloodfin.curves.Curve.new(a,.ThirtyE360,[d1,d2],[1.0/1.05f64,1.0/(1.05f64*1.05)])else{assert false
+        return}
+    let .Ok(pv)=c.present_value(b.cashflows(),.Reject)else{assert false
+        return}
+    let .Ok(metrics)=b.metrics(a,0.05)else{assert false
+        return}
+    assert near_integration(pv,100.0,1e-10)
+    assert near_integration(metrics.dirty,pv,1e-10)
+    let periods=b.periods()
+    let .Ok(swap)=bloodfin.instruments.interest_rate_swap(c,c,periods,periods,bloodfin.instruments.SwapTerms{notional:100.0,fixed_rate:0.05,spread:0.0,direction:.PayFixed},.Reject)else{assert false
+        return}
+    assert near_integration(swap.pv,0.0,1e-10)
+    assert near_integration(swap.par_rate,0.05,1e-12)
+}
+test "option market quote inverse surface tree and Monte Carlo consistency"{
+    let p=bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.04,dividend:0.02,volatility:0.23}
+    let .Some(quote)=bloodfin.pricing.price(.Call,p)else{assert false
+        return}
+    let .Some(iv)=bloodfin.pricing.implied_volatility(.Call,p,quote,2.0,1e-10)else{assert false
+        return}
+    let .Ok(surface)=bloodfin.volatility.Surface.new([1.0f64],[0.0f64],[iv])else{assert false
+        return}
+    let .Ok(sigma)=surface.implied_vol(1.0,0.0)else{assert false
+        return}
+    let fitted=bloodfin.pricing.European{volatility:sigma,..p}
+    let .Ok(tree)=bloodfin.derivatives.tree_price(.Call,fitted,.European,512)else{assert false
+        return}
+    assert near_integration(tree.value,quote,0.02)
+    let .Ok(mc)=bloodfin.montecarlo.price(.Call,fitted,.European,bloodfin.montecarlo.Config{observations:3000,seed:8237,steps:1,pilot:500,method:.AntitheticControl})else{assert false
+        return}
+    assert (mc.price-quote).abs()<4.0*mc.standard_error
+}
+test "calibrated flat vol reprice and numerical delta stress agreement"{
+    let p=bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.04,dividend:0.02,volatility:0.24}
+    let .Some(price)=bloodfin.pricing.price(.Put,p)else{assert false
+        return}
+    let .Ok(fit)=bloodfin.calibration.fit_flat_vol([bloodfin.calibration.Quote{side:.Put,contract:p,market_price:price,weight:1.0}],bloodfin.calibration.Config{min_vol:0.0,max_vol:1.0,grid_intervals:20,vol_tolerance:1e-9,max_iterations:100,rmse_tolerance:1e-6})else{assert false
+        return}
+    assert fit.residual_met
+    let q=bloodfin.pricing.European{volatility:fit.volatility,..p}
+    let .Ok(g)=bloodfin.volatility.numerical_greeks(.Analytic,.Put,q,bloodfin.volatility.Bumps{spot:0.01,years:0.0001,rate:0.0001,volatility:0.0001})else{assert false
+        return}
+    let .Ok(s)=bloodfin.stress.option_stress(.Put,q,1.0,bloodfin.stress.OptionShock{spot:0.01,volatility:0.0,rate:0.0,dividend:0.0,years:0.0})else{assert false
+        return}
+    assert near_integration(s.pnl,g.delta*0.01+0.5*g.gamma*0.0001,1e-10)
+}
+test "portfolio optimisation variance agrees with factor decomposition"{
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[0.04f64,0.01,0.01,0.09])else{assert false
+        return}
+    let .Ok(p)=bloodfin.portfolio.optimize(c,[0.06f64,0.1],[0.0f64,0.0],[1.0f64,1.0],bloodfin.portfolio.Config{risk_aversion:2.0,tolerance:1e-10,max_iterations:1000})else{assert false
+        return}
+    assert p.status is .Converged
+    let .Ok(d)=bloodfin.linalg.Matrix.identity(2)else{assert false
+        return}
+    let .Ok(f)=bloodfin.stress.factor_variance(d,p.weights,c,1e-12)else{assert false
+        return}
+    assert near_integration(f.variance,p.variance,1e-12)
+    assert near_integration(f.variance_contributions[0]+f.variance_contributions[1],f.variance,1e-12)
+    let .Ok(g)=bloodfin.linalg.Matrix.zeros(2,2)else{assert false
+        return}
+    let .Ok(shocks)=bloodfin.linalg.Matrix.from_row_major(3,2,[0.05f64,-0.1,-0.3,0.05,0.01,0.02])else{assert false
+        return}
+    let .Ok(s)=bloodfin.stress.scenarios(d,g,p.weights,shocks)else{assert false
+        return}
+    let .Ok(t)=s.tail([1.0f64,1.0,1.0],0.9)else{assert false
+        return}
+    assert near_integration(t.expected_shortfall,-s.worst_pnl,1e-12)
+}

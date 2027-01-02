@@ -1,0 +1,107 @@
+namespace bloodfin.derivatives
+
+priv fn contract()->bloodfin.pricing.European{
+    bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:0.2}
+}
+priv fn near_tree(x:f64,y:f64,tol:f64)->bool{(x-y).abs()<=tol}
+
+test "one step equals independently derived two state expectation"{
+    let p=contract()
+    let up=p.volatility.exp()
+    let down=1.0/up
+    let prob=((p.rate-p.dividend).exp()-down)/(up-down)
+    let disc=(-p.rate).exp()
+    let .Ok(c)=tree_price(.Call,p,.European,1)else{assert false
+        return}
+    let .Ok(q)=tree_price(.Put,p,.European,1)else{assert false
+        return}
+    assert near_tree(c.probability??-1.0,prob,1e-14)
+    assert near_tree(c.value,disc*prob*(100.0*up-100.0),1e-12)
+    assert near_tree(q.value,disc*(1.0-prob)*(100.0-100.0*down),1e-12)
+}
+test "two step directly enumerated nonzero terminal payoff"{
+    let p=contract()
+    let u=(p.volatility*(0.5f64).sqrt()).exp()
+    let d=1.0/u
+    let q=(((p.rate-p.dividend)*0.5).exp()-d)/(u-d)
+    let .Ok(r)=tree_price(.Call,p,.European,2)else{assert false
+        return}
+    assert near_tree(r.value,(-p.rate).exp()*q*q*(p.spot*u*u-p.strike),1e-11)
+}
+test "European tree parity at negative and positive rates"{
+    for rate in [-0.03f64,0.0,0.05]{
+        let p=bloodfin.pricing.European{rate,..contract()}
+        let .Ok(c)=tree_price(.Call,p,.European,64)else{assert false
+            return}
+        let .Ok(q)=tree_price(.Put,p,.European,64)else{assert false
+            return}
+        assert near_tree(c.value-q.value,p.spot*(-p.dividend).exp()-p.strike*(-rate).exp(),1e-10)
+    }
+}
+test "lattice converges to analytic European price"{
+    let p=contract()
+    let .Ok(r)=tree_convergence(.Call,p,.European,128)else{assert false
+        return}
+    let exact=bloodfin.pricing.price(.Call,p)??-1.0
+    assert (r.fine.value-exact).abs()<0.015
+    assert (r.fine.value-exact).abs()<(r.coarse.value-exact).abs()
+    assert r.fine.steps==256
+    assert near_tree(r.absolute_difference,(r.fine.value-r.coarse.value).abs(),1e-15)
+}
+test "American put dominates European and intrinsic"{
+    let p=bloodfin.pricing.European{spot:85.0,rate:0.08,dividend:0.0,..contract()}
+    let .Ok(a)=tree_price(.Put,p,.American,128)else{assert false
+        return}
+    let .Ok(e)=tree_price(.Put,p,.European,128)else{assert false
+        return}
+    assert a.value>=15.0
+    assert a.value>e.value
+    assert a.early_exercise_nodes>0
+}
+test "nondividend American call equal to European for positive rate"{
+    let p=bloodfin.pricing.European{dividend:0.0,..contract()}
+    let .Ok(a)=tree_price(.Call,p,.American,128)else{assert false
+        return}
+    let .Ok(e)=tree_price(.Call,p,.European,128)else{assert false
+        return}
+    assert near_tree(a.value,e.value,1e-10)
+}
+test "deep in money American put immediate exercise"{
+    let p=bloodfin.pricing.European{spot:10.0,rate:0.1,dividend:0.0,..contract()}
+    let .Ok(a)=tree_price(.Put,p,.American,64)else{assert false
+        return}
+    assert near_tree(a.value,90.0,1e-12)
+}
+test "expiry and deterministic limit"{
+    let p=bloodfin.pricing.European{spot:110.0,years:0.0,..contract()}
+    let .Ok(a)=tree_price(.Call,p,.American,8)else{assert false
+        return}
+    assert a.value==10.0
+    assert a.probability is .None
+    let z=bloodfin.pricing.European{volatility:0.0,..contract()}
+    let .Ok(e)=tree_price(.Call,z,.European,8)else{assert false
+        return}
+    assert near_tree(e.value,bloodfin.pricing.price(.Call,z)??-1.0,1e-11)
+    let k=bloodfin.pricing.European{spot:80.0,volatility:0.0,dividend:0.0,..contract()}
+    let .Ok(a)=tree_price(.Put,k,.American,16)else{assert false
+        return}
+    assert near_tree(a.value,20.0,1e-12)
+}
+test "price monotone in spot and strike"{
+    let p=contract()
+    let .Ok(a)=tree_price(.Call,p,.American,64)else{assert false
+        return}
+    let .Ok(b)=tree_price(.Call,bloodfin.pricing.European{spot:110.0,..p},.American,64)else{assert false
+        return}
+    let .Ok(c)=tree_price(.Call,bloodfin.pricing.European{strike:110.0,..p},.American,64)else{assert false
+        return}
+    assert b.value>a.value && a.value>c.value
+}
+test "invalid tree inputs and probability not silently clamped"{
+    let p=contract()
+    assert tree_price(.Call,p,.European,0) is .Err(.InvalidSteps)
+    assert tree_price(.Call,p,.European,4097) is .Err(.InvalidSteps)
+    assert tree_convergence(.Call,p,.European,2049) is .Err(.InvalidSteps)
+    assert tree_price(.Put,bloodfin.pricing.European{spot:0.0,..p},.European,8) is .Err(.InvalidContract)
+    assert tree_price(.Call,bloodfin.pricing.European{volatility:0.001,rate:1.0,..p},.European,1) is .Err(.InvalidProbability)
+}

@@ -1,0 +1,118 @@
+namespace bloodfin.stochastic
+
+priv fn near_rng(a:f64,b:f64,tol:f64)->bool{(a-b).abs()<=tol}
+
+test "specified SplitMix64 integer golden sequence seed zero"{
+    let r=Random.seed(0)
+    assert r.next_u64()==0xe220a8397b1dcdafu64
+    assert r.next_u64()==0x6e789e6aa1b965f4u64
+    assert r.next_u64()==0x06c45d188009454fu64
+    assert r.next_u64()==0xf88bb8a8724c81ecu64
+}
+test "seed replay and open uniform interval"{
+    let r=Random.seed(12345)
+    let s=Random.seed(12345)
+    for i in 0..1000{
+        let x=r.uniform_open()
+        assert x>0.0 && x<1.0
+        assert x==s.uniform_open()
+    }
+}
+test "bounded integers preserve range and replay"{
+    let r=Random.seed(9)
+    let s=Random.seed(9)
+    assert r.below(0) is .None
+    for i in 0..500{
+        for n in [1u64,7,4294967297,0x8000000000000001u64,0xffffffffffffffffu64]{
+            let .Some(x)=r.below(n)else{assert false
+                return}
+            assert x<n
+            assert x==(s.below(n)??n)
+        }
+    }
+}
+test "Box Muller pair exactly matches uniforms and spare replay"{
+    let r=Random.seed(10)
+    let s=Random.seed(10)
+    let rad=(-2.0*s.uniform_open().ln()).sqrt()
+    let angle=2.0*std.f64.PI*s.uniform_open()
+    assert near_rng(r.normal(),rad*angle.cos(),1e-14)
+    assert near_rng(r.normal(),rad*angle.sin(),1e-14)
+    assert r.next_u64()==s.next_u64()
+}
+test "fixed seed statistical smoke check for normal moments"{
+    let r=Random.seed(271828)
+    let mean:f64=0.0
+    let second:f64=0.0
+    let n:u64=20000
+    for i in 0..n{
+        let z=r.normal()
+        mean=mean+z
+        second=second+z*z
+    }
+    mean=mean/20000.0
+    second=second/20000.0
+    assert mean.abs()<0.035
+    assert (second-1.0).abs()<0.06
+}
+test "Brownian and exact GBM transition from supplied shock"{
+    let b=Brownian{drift:0.1,diffusion:0.3}
+    let .Ok(x)=b.step(1.0,0.25,2.0)else{assert false
+        return}
+    assert near_rng(x,1.325,1e-14)
+    let g=GBM{drift:0.05,volatility:0.2}
+    let .Ok(y)=g.step(100.0,0.25,2.0)else{assert false
+        return}
+    assert near_rng(y,100.0*(0.2075f64).exp(),1e-12)
+}
+test "exact OU deterministic and stochastic transition"{
+    let p=OU{speed:0.4,mean:2.0,diffusion:0.3}
+    let .Ok(y)=p.step(5.0,2.0,1.0)else{assert false
+        return}
+    let expected=2.0+3.0*(-0.8f64).exp()+0.3*((1.0-(-1.6f64).exp())/0.8).sqrt()
+    assert near_rng(y,expected,1e-13)
+    let .Ok(z)=OU{speed:0.0,..p}.step(5.0,4.0,-1.0)else{assert false
+        return}
+    assert near_rng(z,4.4,1e-13)
+}
+test "path replay exact semigroup for deterministic GBM"{
+    let p=GBM{drift:0.05,volatility:0.0}
+    let .Ok(v)=gbm_path(p,100.0,0.25,[0.0f64,1.0,-2.0,0.0])else{assert false
+        return}
+    assert v.len()==5
+    assert v[0]==100.0
+    assert near_rng(v[4],100.0*(0.05f64).exp(),1e-12)
+}
+test "correlation limiting cases and invalid processes"{
+    let .Ok((a,b))=correlated_pair(2.0,3.0,-1.0)else{assert false
+        return}
+    assert a==2.0 && b== -2.0
+    let .Ok((_,c))=correlated_pair(2.0,3.0,0.0)else{assert false
+        return}
+    assert c==3.0
+    assert correlated_pair(1.0,1.0,1.01) is .Err(.InvalidParameters)
+    assert GBM{drift:0.0,volatility:0.2}.step(0.0,1.0,0.0) is .Err(.InvalidParameters)
+    assert Brownian{drift:0.0,diffusion:-0.2}.step(0.0,1.0,0.0) is .Err(.InvalidParameters)
+    assert OU{speed:1.0,mean:0.0,diffusion:0.2}.step(1.0,-1.0,0.0) is .Err(.InvalidGrid)
+}
+
+test "correlated normal sample follows requested correlation"{
+    let r=Random.seed(2027)
+    let cross:f64=0.0
+    let xx:f64=0.0
+    let yy:f64=0.0
+    for i in 0..12000{
+        let .Ok((x,y))=correlated_pair(r.normal(),r.normal(),-0.65)else{assert false
+            return}
+        cross=cross+x*y
+        xx=xx+x*x
+        yy=yy+y*y
+    }
+    assert (cross/(xx*yy).sqrt()+0.65).abs()<0.04
+}
+test "tiny mean reversion limit matches Brownian transition"{
+    let p=OU{speed:1e-15,mean:2.0,diffusion:0.3}
+    let .Ok(v)=p.step(5.0,0.5,0.7)else{assert false
+        return}
+    assert near_rng(v,5.0+0.3*(0.5f64).sqrt()*0.7,1e-13)
+}

@@ -1,0 +1,162 @@
+namespace bloodfin.probability
+
+priv fn eq_value(r: Result<f64, ProbabilityError>, expected: f64, tol: f64) -> bool {
+    match r { .Ok(v) => (v - expected).abs() <= tol, .Err(_) => false }
+}
+
+test "standard normal analytic reference values" {
+    let n = Normal { mean: 0.0, sd: 1.0 }
+    assert eq_value(normal_pdf(n, 0.0), 0.3989422804014327, 2e-15)
+    assert eq_value(normal_cdf(n, 0.0), 0.5, 2e-15)
+    assert eq_value(normal_cdf(n, 1.0), 0.8413447460685429, 2e-15)
+    assert eq_value(normal_survival(n, 1.0), 0.15865525393145707, 2e-15)
+    assert eq_value(normal_quantile(n, 0.975), 1.959963984540054, 1e-10)
+}
+
+test "normal inverse lower and upper tail roundtrips" {
+    let n = Normal { mean: 0.0, sd: 1.0 }
+    let ps: [f64; 9] = [1e-300, 1e-100, 1e-20, 1e-10, 0.01, 0.5, 0.99, 0.99999999, 0.999999999999]
+    for p in ps {
+        let .Ok(q) = normal_quantile(n, p) else { assert false
+            return }
+        let tail = if p <= 0.5 { normal_cdf(n, q) } else { normal_survival(n, q) }
+        let .Ok(t) = tail else { assert false
+            return }
+        let target = if p <= 0.5 { p } else { 1.0 - p }
+        assert (t / target - 1.0).abs() <= 2e-10
+    }
+}
+
+test "normal survival retained at large positive argument" {
+    let n = Normal { mean: 0.0, sd: 1.0 }
+    let .Ok(t) = normal_survival(n, 10.0) else { assert false
+        return }
+    assert t > 0.0
+    assert (t / 7.61985302416047e-24 - 1.0).abs() < 1e-12
+    assert eq_value(normal_cdf(n, -10.0), t, 0.0)
+}
+
+test "normal location-scale and monotonic inverse" {
+    let n = Normal { mean: 10.0, sd: 2.0 }
+    assert eq_value(normal_cdf(n, 12.0), 0.8413447460685429, 1e-14)
+    assert eq_value(normal_pdf(n, 10.0), 0.19947114020071635, 2e-15)
+    assert eq_value(normal_quantile(n, 0.5), 10.0, 0.0)
+    let prior = -1e100
+    for i in 1..100u64 {
+        let .Ok(q) = normal_quantile(n, i.to_f64() / 100.0) else { assert false
+            return }
+        assert q > prior
+        prior = q
+    }
+}
+
+test "normal extreme subtraction falls back to scaled operands" {
+    let n = Normal { mean: -1e308, sd: 1e308 }
+    assert eq_value(normal_cdf(n, 1e308), 0.9772498680518208, 1e-14)
+}
+
+test "normal rejects invalid parameters and unbounded probability endpoints" {
+    let n = Normal { mean: 0.0, sd: 1.0 }
+    let bad = Normal { mean: 0.0, sd: 0.0 }
+    assert normal_pdf(bad, 0.0) is .Err(.InvalidParameters)
+    assert normal_cdf(n, std.f64.NAN) is .Err(.InvalidObservation)
+    assert normal_quantile(n, 0.0) is .Err(.InvalidProbability)
+    assert normal_quantile(n, 1.0) is .Err(.InvalidProbability)
+    assert normal_quantile(n, std.f64.NAN) is .Err(.InvalidProbability)
+}
+
+test "normal density integrates to one on wide symmetric interval" {
+    let n = Normal { mean: 0.0, sd: 1.0 }
+    let r = bloodfin.numerics.integrate(-8.0, 8.0, 512, .Simpson) { x =>
+        match normal_pdf(n, x) { .Ok(v) => Option.Some(v), .Err(_) => Option.None }
+    }
+    let .Ok(a) = r else { assert false
+        return }
+    assert (a.value - 1.0).abs() < 1e-12
+}
+
+test "exponential closed form and support" {
+    let e = Exponential { rate: 2.0 }
+    assert eq_value(exponential_pdf(e, 0.0), 2.0, 2e-15)
+    assert eq_value(exponential_cdf(e, 0.5), 1.0 - (-1.0f64).exp(), 1e-15)
+    assert eq_value(exponential_survival(e, 0.5), (-1.0f64).exp(), 1e-15)
+    assert eq_value(exponential_quantile(e, 0.5), 2.0f64.ln() / 2.0, 1e-15)
+    assert eq_value(exponential_pdf(e, -1.0), 0.0, 0.0)
+    assert eq_value(exponential_cdf(e, -1.0), 0.0, 0.0)
+    assert eq_value(exponential_survival(e, -1.0), 1.0, 0.0)
+}
+
+test "exponential preserves tiny cdf and inverse probabilities" {
+    let e = Exponential { rate: 1.0 }
+    let .Ok(p) = exponential_cdf(e, 1e-20) else { assert false
+        return }
+    assert p > 0.0
+    assert (p / 1e-20 - 1.0).abs() < 1e-14
+    let .Ok(q) = exponential_quantile(e, 1e-20) else { assert false
+        return }
+    assert (q / 1e-20 - 1.0).abs() < 1e-14
+    let .Ok(r) = exponential_quantile(e, 0.9999999999) else { assert false
+        return }
+    let .Ok(t) = exponential_survival(e, r) else { assert false
+        return }
+    assert (t / (1.0 - 0.9999999999) - 1.0).abs() < 1e-12
+}
+
+test "exponential parameter and input validation" {
+    let e = Exponential { rate: 1.0 }
+    assert exponential_pdf(Exponential { rate: -1.0 }, 0.0) is .Err(.InvalidParameters)
+    assert exponential_cdf(e, std.f64.INFINITY) is .Err(.InvalidObservation)
+    assert exponential_quantile(e, 1.0) is .Err(.InvalidProbability)
+    assert eq_value(exponential_quantile(e, 0.0), 0.0, 0.0)
+}
+
+test "lognormal transformation density and quantile" {
+    let l = LogNormal { log_mean: 0.0, log_sd: 1.0 }
+    assert eq_value(lognormal_pdf(l, 1.0), 0.3989422804014327, 2e-15)
+    assert eq_value(lognormal_cdf(l, 1.0), 0.5, 1e-15)
+    assert eq_value(lognormal_quantile(l, 0.5), 1.0, 1e-15)
+    assert eq_value(lognormal_cdf(l, 0.0), 0.0, 0.0)
+    assert eq_value(lognormal_pdf(l, -1.0), 0.0, 0.0)
+    assert eq_value(lognormal_survival(l, -1.0), 1.0, 0.0)
+    let .Ok(q) = lognormal_quantile(l, 0.9) else { assert false
+        return }
+    assert eq_value(lognormal_cdf(l, q), 0.9, 1e-10)
+}
+
+test "lognormal endpoints and unrepresentable results" {
+    let l = LogNormal { log_mean: 0.0, log_sd: 1.0 }
+    assert eq_value(lognormal_quantile(l, 0.0), 0.0, 0.0)
+    assert lognormal_quantile(l, 1.0) is .Err(.InvalidProbability)
+    assert lognormal_quantile(LogNormal { log_mean: -1000.0, log_sd: 1.0 }, 0.5) is .Err(.PrecisionLimit)
+    assert lognormal_quantile(LogNormal { log_mean: 1000.0, log_sd: 1.0 }, 0.5) is .Err(.NonFinite)
+}
+
+test "uniform support and linear inversion" {
+    let u = Uniform { lo: -2.0, hi: 6.0 }
+    assert eq_value(uniform_pdf(u, 3.0), 0.125, 0.0)
+    assert eq_value(uniform_pdf(u, -3.0), 0.0, 0.0)
+    assert eq_value(uniform_cdf(u, 0.0), 0.25, 0.0)
+    assert eq_value(uniform_survival(u, 0.0), 0.75, 0.0)
+    assert eq_value(uniform_quantile(u, 0.25), 0.0, 0.0)
+    assert eq_value(uniform_quantile(u, 0.0), -2.0, 0.0)
+    assert eq_value(uniform_quantile(u, 1.0), 6.0, 0.0)
+}
+
+test "uniform rejects reversed degenerate and overflowing bounds" {
+    assert uniform_pdf(Uniform { lo: 1.0, hi: 1.0 }, 1.0) is .Err(.InvalidParameters)
+    assert uniform_cdf(Uniform { lo: 3.0, hi: 1.0 }, 2.0) is .Err(.InvalidParameters)
+    assert uniform_cdf(Uniform { lo: -1e308, hi: 1e308 }, 0.0) is .Err(.InvalidParameters)
+}
+
+test "Bernoulli probabilities and discrete quantile definition" {
+    let b = Bernoulli { success: 0.25 }
+    assert eq_value(bernoulli_pmf(b, 0), 0.75, 0.0)
+    assert eq_value(bernoulli_pmf(b, 1), 0.25, 0.0)
+    assert eq_value(bernoulli_pmf(b, 2), 0.0, 0.0)
+    assert eq_value(bernoulli_cdf(b, -1.0), 0.0, 0.0)
+    assert eq_value(bernoulli_cdf(b, 0.99), 0.75, 0.0)
+    assert eq_value(bernoulli_cdf(b, 1.0), 1.0, 0.0)
+    assert bernoulli_quantile(b, 0.75) is .Ok(0)
+    assert bernoulli_quantile(b, 0.751) is .Ok(1)
+    assert bernoulli_quantile(b, -1.0) is .Err(.InvalidProbability)
+}

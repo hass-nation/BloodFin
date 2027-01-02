@@ -1,0 +1,215 @@
+namespace bloodfin.curves
+
+@derive(Copy)
+pub enum CurveError{InvalidGrid,NonFinite,OutOfDomain,InvalidInstrument,InvalidCalibration,Unbracketed,NonConvergence}
+@derive(Copy)
+pub enum Extrapolation{Reject,LogLinear}
+
+pub struct Curve{
+    priv asof:bloodfin.time.Date,
+    priv dc:bloodfin.time.DayCount,
+    priv dates:Vec<bloodfin.time.Date>,
+    priv times:Vec<f64>,
+    priv discounts:Vec<f64>,
+    priv logs:Vec<f64>,
+}
+
+priv fn anchored(asof:bloodfin.time.Date,dc:bloodfin.time.DayCount)->Curve{
+    let dates=Vec.new<bloodfin.time.Date>()
+    let times=Vec.new<f64>()
+    let discounts=Vec.new<f64>()
+    let logs=Vec.new<f64>()
+    dates.push(asof)
+    times.push(0.0)
+    discounts.push(1.0)
+    logs.push(0.0)
+    Curve{asof,dc,dates,times,discounts,logs}
+}
+pub fn Curve.as_of(c:Curve)->bloodfin.time.Date{c.asof}
+pub fn Curve.pillar_count(c:Curve)->u64{c.times.len()-1}
+pub fn Curve.pillar_dates(c:Curve)->Vec<bloodfin.time.Date>{c.dates.clone()}
+pub fn Curve.discount_factors(c:Curve)->Vec<f64>{c.discounts.clone()}
+
+// Input maturities exclude the as-of anchor. D>1 is allowed for negative rates.
+pub fn Curve.new(asof:bloodfin.time.Date,dc:bloodfin.time.DayCount,dates:[bloodfin.time.Date],dfs:[f64])->Result<Curve,CurveError>{
+    if dates.len()==0 || dates.len()!=dfs.len(){return .Err(.InvalidGrid)}
+    let c=anchored(asof,dc)
+    for i in 0..dates.len(){
+        let t=bloodfin.time.year_fraction(asof,dates[i],dc)
+        let df=dfs[i]
+        if dates[i].ordinal()<=c.dates[i].ordinal() || !t.is_finite() || t<=c.times[i]{return .Err(.InvalidGrid)}
+        if !df.is_finite() || df<=0.0{return .Err(.NonFinite)}
+        c.dates.push(dates[i])
+        c.times.push(t)
+        c.discounts.push(df)
+        c.logs.push(df.ln())
+    }
+    .Ok(c)
+}
+
+priv fn log_at(c:Curve,t:f64,policy:Extrapolation)->Result<f64,CurveError>{
+    if !t.is_finite(){return .Err(.NonFinite)}
+    if t<0.0{return .Err(.OutOfDomain)}
+    let n=c.times.len()
+    if t==0.0{return .Ok(0.0)}
+    if n<2{return .Err(.OutOfDomain)}
+    let lo:u64=0
+    let hi=n-1
+    if t>c.times[hi]{
+        if policy is .Reject{return .Err(.OutOfDomain)}
+        lo=hi-1
+    }else{
+        while hi-lo>1{
+            let mid=lo+(hi-lo)/2
+            if t<c.times[mid]{hi=mid}else{lo=mid}
+        }
+    }
+    if t==c.times[lo]{return .Ok(c.logs[lo])}
+    if t==c.times[hi]{return .Ok(c.logs[hi])}
+    let w=(t-c.times[lo])/(c.times[hi]-c.times[lo])
+    let v=if w<=1.0{c.logs[lo]*(1.0-w)+c.logs[hi]*w}else{c.logs[lo]+w*(c.logs[hi]-c.logs[lo])}
+    if !v.is_finite(){return .Err(.NonFinite)}
+    .Ok(v)
+}
+pub fn Curve.discount_time(c:Curve,t:f64,policy:Extrapolation)->Result<f64,CurveError>{
+    if !t.is_finite(){return .Err(.NonFinite)}
+    if t<0.0{return .Err(.OutOfDomain)}
+    // Use binary search to return exactly stored factors at grid knots.
+    let lo:u64=0
+    let hi=c.times.len()
+    while lo<hi{
+        let mid=lo+(hi-lo)/2
+        if c.times[mid]<t{lo=mid+1}else{hi=mid}
+    }
+    if lo<c.times.len() && c.times[lo]==t{return .Ok(c.discounts[lo])}
+    match log_at(c,t,policy){
+        .Err(e)=>.Err(e),
+        .Ok(log)=>{
+            let df=log.exp()
+            if !df.is_finite() || df<=0.0{.Err(.NonFinite)}else{.Ok(df)}
+        },
+    }
+}
+priv fn date_in_domain(c:Curve,d:bloodfin.time.Date,policy:Extrapolation)->bool{
+    d.ordinal()>=c.asof.ordinal() && (!(policy is .Reject) || d.ordinal()<=c.dates[c.dates.len()-1].ordinal())
+}
+pub fn Curve.discount(c:Curve,d:bloodfin.time.Date,policy:Extrapolation)->Result<f64,CurveError>{
+    if !date_in_domain(c,d,policy){return .Err(.OutOfDomain)}
+    c.discount_time(bloodfin.time.year_fraction(c.asof,d,c.dc),policy)
+}
+pub fn Curve.zero_rate(c:Curve,d:bloodfin.time.Date,policy:Extrapolation)->Result<f64,CurveError>{
+    if d.ordinal()<=c.asof.ordinal() || !date_in_domain(c,d,policy){return .Err(.OutOfDomain)}
+    let t=bloodfin.time.year_fraction(c.asof,d,c.dc)
+    if t<=0.0{return .Err(.OutOfDomain)}
+    match log_at(c,t,policy){
+        .Err(e)=>.Err(e),
+        .Ok(v)=>{let z=-v/t
+            if z.is_finite(){.Ok(z)}else{.Err(.NonFinite)}},
+    }
+}
+
+@derive(Copy)
+pub enum ForwardConvention{Continuous,Simple}
+
+pub fn Curve.forward_rate(c:Curve,a:bloodfin.time.Date,b:bloodfin.time.Date,convention:ForwardConvention,policy:Extrapolation)->Result<f64,CurveError>{
+    if !date_in_domain(c,a,policy) || !date_in_domain(c,b,policy) || b.ordinal()<=a.ordinal(){return .Err(.OutOfDomain)}
+    let ta=bloodfin.time.year_fraction(c.asof,a,c.dc)
+    let tb=bloodfin.time.year_fraction(c.asof,b,c.dc)
+    let dt=tb-ta
+    if dt<=0.0{return .Err(.OutOfDomain)}
+    let la=match log_at(c,ta,policy){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+    let lb=match log_at(c,tb,policy){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+    let diff=la-lb
+    let f=match convention{.Continuous=>diff/dt,.Simple=>diff.expm1()/dt}
+    if f.is_finite(){.Ok(f)}else{.Err(.NonFinite)}
+}
+
+pub fn Curve.present_value(c:Curve,flows:[bloodfin.fixedincome.Cashflow],policy:Extrapolation)->Result<f64,CurveError>{
+    let s=bloodfin.numerics.Sum.new()
+    for cf in flows{
+        if !cf.amount.is_finite(){return .Err(.NonFinite)}
+        let d=match c.discount(cf.payment,policy){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+        if !s.add(cf.amount*d){return .Err(.NonFinite)}
+    }
+    match s.value(){.Ok(v)=>.Ok(v),.Err(_)=>.Err(.NonFinite)}
+}
+
+pub struct CalibrationInstrument{
+    priv maturity:bloodfin.time.Date,
+    priv price:f64,
+    priv flows:Vec<bloodfin.fixedincome.Cashflow>,
+}
+pub fn CalibrationInstrument.new(maturity:bloodfin.time.Date,price:f64,flows:[bloodfin.fixedincome.Cashflow])->Result<CalibrationInstrument,CurveError>{
+    if !price.is_finite() || price<=0.0 || flows.len()==0{return .Err(.InvalidInstrument)}
+    for i in 0..flows.len(){
+        let f=flows[i]
+        if !f.amount.is_finite()||f.amount<0.0 || (i>0 && f.payment.ordinal()<=flows[i-1].payment.ordinal()){
+            return .Err(.InvalidInstrument)
+        }
+    }
+    let last=flows[flows.len()-1]
+    if last.payment.ordinal()!=maturity.ordinal() || last.amount<=0.0{return .Err(.InvalidInstrument)}
+    .Ok(CalibrationInstrument{maturity,price,flows:flows.to_vec()})
+}
+@derive(Copy)
+pub struct BootstrapConfig{pub min_logdf:f64,pub max_logdf:f64,pub price_tol:f64}
+@derive(Copy)
+pub struct CalibrationPoint{
+    pub maturity:bloodfin.time.Date,pub discount:f64,pub price_residual:f64,pub iterations:u64,pub evaluations:u64,
+}
+pub struct BootstrapResult{pub curve:Curve,pub reports:Vec<CalibrationPoint>}
+
+priv fn candidate_price(c:Curve,inst:CalibrationInstrument,tnew:f64,lognew:f64)->Option<f64>{
+    let last=c.times.len()-1
+    let known=c.times[last]
+    let sum=bloodfin.numerics.Sum.new()
+    for f in inst.flows{
+        let t=bloodfin.time.year_fraction(c.asof,f.payment,c.dc)
+        let log=if t<=known{
+            match log_at(c,t,.Reject){.Ok(v)=>v,.Err(_)=>return .None}
+        }else{
+            let w=(t-known)/(tnew-known)
+            c.logs[last]*(1.0-w)+lognew*w
+        }
+        let df=log.exp()
+        if !df.is_finite()||df<=0.0||!sum.add(f.amount*df){return .None}
+    }
+    match sum.value(){.Ok(v)=>Option.Some(v),.Err(_)=>Option.None}
+}
+
+// Sequential single-curve bootstrap. Intermediate coupon dates lie on
+// log-linear extensions between last known pillar and trial new pillar.
+pub fn bootstrap(asof:bloodfin.time.Date,dc:bloodfin.time.DayCount,instruments:[CalibrationInstrument],cfg:BootstrapConfig)->Result<BootstrapResult,CurveError>{
+    if instruments.len()==0 || !cfg.min_logdf.is_finite() || !cfg.max_logdf.is_finite() ||
+        cfg.min_logdf>=cfg.max_logdf || cfg.min_logdf< -700.0 || cfg.max_logdf>700.0 || !cfg.price_tol.is_finite() || cfg.price_tol<=0.0{
+        return .Err(.InvalidCalibration)
+    }
+    let c=anchored(asof,dc)
+    let reports=Vec.with_capacity<CalibrationPoint>(instruments.len())
+    for i in 0..instruments.len(){
+        let inst=instruments[i]
+        let last=c.times.len()-1
+        let t=bloodfin.time.year_fraction(asof,inst.maturity,dc)
+        if inst.maturity.ordinal()<=c.dates[last].ordinal() || t<=c.times[last]{return .Err(.InvalidGrid)}
+        for f in inst.flows{
+            if f.payment.ordinal()<=asof.ordinal(){return .Err(.InvalidInstrument)}
+        }
+        let config=bloodfin.numerics.RootConfig{x_tol:0.0,f_tol:cfg.price_tol,max_iter:256,method:.Bisection}
+        let r=bloodfin.numerics.bracketed(cfg.min_logdf,cfg.max_logdf,config){log=>
+            match candidate_price(c,inst,t,log){.Some(v)=>Option.Some(v-inst.price),.None=>Option.None}
+        }
+        let report=match r{
+            .Ok(v)=>v,.Err(.Unbracketed)=>return .Err(.Unbracketed),.Err(_)=>return .Err(.NonFinite),
+        }
+        if !report.residual_met(){return .Err(.NonConvergence)}
+        let df=report.root.exp()
+        if !df.is_finite()||df<=0.0{return .Err(.NonFinite)}
+        c.dates.push(inst.maturity)
+        c.times.push(t)
+        c.logs.push(report.root)
+        c.discounts.push(df)
+        reports.push(CalibrationPoint{maturity:inst.maturity,discount:df,price_residual:report.residual,
+            iterations:report.iterations,evaluations:report.evaluations})
+    }
+    .Ok(BootstrapResult{curve:c,reports})
+}

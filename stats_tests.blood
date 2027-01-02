@@ -36,4 +36,3 @@ test "annualized volatility" {
     assert ((annualized_volatility(r, 252.0) ?? -1.0) - 0.15874507866387544).abs() < 1e-12
     assert annualized_volatility(r, -1.0) is .None
 }
-

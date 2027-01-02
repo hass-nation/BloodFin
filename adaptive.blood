@@ -1,0 +1,188 @@
+namespace bloodfin.numerics
+
+@derive(Copy)
+pub enum SearchStatus { Converged, IterationLimit, Stalled }
+@derive(Copy)
+pub struct MinConfig { pub x_tol:f64, pub max_iter:u64 }
+@derive(Copy)
+pub struct MinReport {
+    pub x:f64,pub value:f64,pub lo:f64,pub hi:f64,
+    pub iterations:u64,pub evaluations:u64,pub status:SearchStatus,
+}
+priv fn convex(a:f64,b:f64,t:f64)->f64 {a*(1.0-t)+b*t}
+
+// Golden-section minimization on an assumed continuous unimodal objective.
+// Records best evaluated point; interval convergence does not certify a global minimum.
+pub fn minimize(lo0:f64,hi0:f64,cfg:MinConfig,f:f64->Option<f64>)->Result<MinReport,NumericError>{
+    if !lo0.is_finite() || !hi0.is_finite() || lo0>=hi0 {return .Err(.InvalidInterval)}
+    if !cfg.x_tol.is_finite() || cfg.x_tol<=0.0 {return .Err(.InvalidTolerance)}
+    if cfg.max_iter==0 || cfg.max_iter>1000000 {return .Err(.InvalidLimit)}
+    let lo=lo0
+    let hi=hi0
+    let g=0.6180339887498948482
+    let .Some(flo)=f(lo) else{return .Err(.UndefinedValue)}
+    let .Some(fhi)=f(hi) else{return .Err(.UndefinedValue)}
+    if !flo.is_finite() || !fhi.is_finite(){return .Err(.NonFinite)}
+    let best=if flo<=fhi {lo}else{hi}
+    let value=flo.min(fhi)
+    let evaluations:u64=2
+    if hi*0.5-lo*0.5<=cfg.x_tol*0.5 {
+        return .Ok(MinReport{x:best,value,lo,hi,iterations:0,evaluations,status:.Converged})
+    }
+    let c=convex(lo,hi,1.0-g)
+    let d=convex(lo,hi,g)
+    if c<=lo || d>=hi || c>=d {
+        return .Ok(MinReport{x:best,value,lo,hi,iterations:0,evaluations,status:.Stalled})
+    }
+    let .Some(vc)=f(c) else{return .Err(.UndefinedValue)}
+    let .Some(vd)=f(d) else{return .Err(.UndefinedValue)}
+    if !vc.is_finite() || !vd.is_finite(){return .Err(.NonFinite)}
+    evaluations+=2
+    let fc=vc
+    let fd=vd
+    if fc<value{best=c
+        value=fc}
+    if fd<value{best=d
+        value=fd}
+    for i in 0..cfg.max_iter{
+        if hi*0.5-lo*0.5<=cfg.x_tol*0.5{
+            return .Ok(MinReport{x:best,value,lo,hi,iterations:i,evaluations,status:.Converged})
+        }
+        if fc<=fd{
+            hi=d
+            d=c
+            fd=fc
+            c=convex(lo,hi,1.0-g)
+            if c<=lo || c>=d{
+                return .Ok(MinReport{x:best,value,lo,hi,iterations:i+1,evaluations,status:.Stalled})
+            }
+            let .Some(v)=f(c) else{return .Err(.UndefinedValue)}
+            evaluations+=1
+            if !v.is_finite(){return .Err(.NonFinite)}
+            fc=v
+            if v<value{best=c
+                value=v}
+        }else{
+            lo=c
+            c=d
+            fc=fd
+            d=convex(lo,hi,g)
+            if d<=c || d>=hi{
+                return .Ok(MinReport{x:best,value,lo,hi,iterations:i+1,evaluations,status:.Stalled})
+            }
+            let .Some(v)=f(d) else{return .Err(.UndefinedValue)}
+            evaluations+=1
+            if !v.is_finite(){return .Err(.NonFinite)}
+            fd=v
+            if v<value{best=d
+                value=v}
+        }
+    }
+    let status=if hi*0.5-lo*0.5<=cfg.x_tol*0.5{SearchStatus.Converged}else{SearchStatus.IterationLimit}
+    .Ok(MinReport{x:best,value,lo,hi,iterations:cfg.max_iter,evaluations,status})
+}
+
+@derive(Copy)
+pub struct AdaptiveConfig{
+    pub abs_tol:f64,pub rel_tol:f64,pub max_evaluations:u64,pub max_depth:u64,
+}
+@derive(Copy)
+pub enum AdaptiveStatus{EstimatedConvergence,EvaluationLimit,DepthLimit,Stalled}
+@derive(Copy)
+pub struct AdaptiveReport{
+    pub value:f64,pub estimated_error:Option<f64>,pub evaluations:u64,
+    pub accepted_panels:u64,pub unresolved_panels:u64,pub status:AdaptiveStatus,
+}
+@derive(Copy)
+priv struct Panel{
+    pub a:f64,pub b:f64,pub fa:f64,pub fm:f64,pub fb:f64,
+    pub coarse:f64,pub tol:f64,pub depth:u64,
+}
+priv fn simpson_panel(a:f64,b:f64,fa:f64,fm:f64,fb:f64)->Result<f64,NumericError>{
+    let width=b-a
+    if !width.is_finite(){return .Err(.InvalidInterval)}
+    let s=Sum.new()
+    if !s.add(fa*(width/6.0)) || !s.add(fm*(width*(2.0/3.0))) || !s.add(fb*(width/6.0)){return .Err(.NonFinite)}
+    s.value()
+}
+priv fn add_panel(mut stack:Vec<Panel>,i:u64,p:Panel){
+    if i==stack.len(){stack.push(p)}else{stack[i]=p}
+}
+
+// Iterative adaptive Simpson with local tolerance splitting. The residual
+// estimator is heuristic for sufficiently smooth integrands, not a certificate.
+pub fn adaptive_integrate(a0:f64,b0:f64,cfg:AdaptiveConfig,f:f64->Option<f64>)->Result<AdaptiveReport,NumericError>{
+    if !a0.is_finite() || !b0.is_finite(){return .Err(.InvalidInterval)}
+    if !cfg.abs_tol.is_finite() || cfg.abs_tol<=0.0 || !cfg.rel_tol.is_finite() || cfg.rel_tol<0.0 {return .Err(.InvalidTolerance)}
+    if cfg.max_evaluations<3 || cfg.max_evaluations>1000000 || cfg.max_depth==0 || cfg.max_depth>32 {return .Err(.InvalidLimit)}
+    if a0==b0 {return .Ok(AdaptiveReport{value:0.0,estimated_error:.Some(0.0),evaluations:0,accepted_panels:0,unresolved_panels:0,status:.EstimatedConvergence})}
+    let sign=if a0<b0 {1.0}else{-1.0}
+    let a=a0.min(b0)
+    let b=a0.max(b0)
+    let m=midpoint(a,b)
+    if m<=a || m>=b {return .Err(.InvalidInterval)}
+    let .Some(fa)=f(a) else{return .Err(.UndefinedValue)}
+    let .Some(fm)=f(m) else{return .Err(.UndefinedValue)}
+    let .Some(fb)=f(b) else{return .Err(.UndefinedValue)}
+    if !fa.is_finite() || !fm.is_finite() || !fb.is_finite(){return .Err(.NonFinite)}
+    let coarse=match simpson_panel(a,b,fa,fm,fb){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+    let tol=cfg.abs_tol+cfg.rel_tol*coarse.abs()
+    if !tol.is_finite(){return .Err(.InvalidTolerance)}
+    let stack=Vec.with_capacity<Panel>(cfg.max_depth+1)
+    stack.push(Panel{a,b,fa,fm,fb,coarse,tol,depth:0})
+    let pending:u64=1
+    let evals:u64=3
+    let accepted:u64=0
+    let unresolved:u64=0
+    let status=AdaptiveStatus.EstimatedConvergence
+    let total=Sum.new()
+    let errors=Sum.new()
+    while pending>0{
+        pending-=1
+        let p=stack[pending]
+        let mid=midpoint(p.a,p.b)
+        let left=midpoint(p.a,mid)
+        let right=midpoint(mid,p.b)
+        if left<=p.a || left>=mid || right<=mid || right>=p.b{
+            if !total.add(p.coarse){return .Err(.NonFinite)}
+            unresolved+=1
+            if !(status is .EvaluationLimit) {status=.Stalled}
+        }else if evals+2>cfg.max_evaluations{
+            if !total.add(p.coarse){return .Err(.NonFinite)}
+            unresolved+=1
+            status=.EvaluationLimit
+        }else{
+            let .Some(fl)=f(left) else{return .Err(.UndefinedValue)}
+            let .Some(fr)=f(right) else{return .Err(.UndefinedValue)}
+            evals+=2
+            if !fl.is_finite() || !fr.is_finite(){return .Err(.NonFinite)}
+            let ls=match simpson_panel(p.a,mid,p.fa,fl,p.fm){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+            let rs=match simpson_panel(mid,p.b,p.fm,fr,p.fb){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+            let refined=ls+rs
+            let diff=refined-p.coarse
+            let err=diff.abs()/15.0
+            if !refined.is_finite() || !err.is_finite(){return .Err(.NonFinite)}
+            if err<=p.tol{
+                if !total.add(refined+diff/15.0) || !errors.add(err){return .Err(.NonFinite)}
+                accepted+=1
+            }else if p.depth>=cfg.max_depth{
+                if !total.add(refined){return .Err(.NonFinite)}
+                unresolved+=1
+                if status is .EstimatedConvergence{status=.DepthLimit}
+            }else{
+                // LIFO: push right first, then left, preserving spatial order.
+                add_panel(mut stack,pending,Panel{a:mid,b:p.b,fa:p.fm,fm:fr,fb:p.fb,coarse:rs,tol:p.tol*0.5,depth:p.depth+1})
+                pending+=1
+                add_panel(mut stack,pending,Panel{a:p.a,b:mid,fa:p.fa,fm:fl,fb:p.fm,coarse:ls,tol:p.tol*0.5,depth:p.depth+1})
+                pending+=1
+            }
+        }
+    }
+    let .Ok(value)=total.value() else{return .Err(.NonFinite)}
+    let estimated:Option<f64>=.None
+    if unresolved==0{
+        let .Ok(err)=errors.value() else{return .Err(.NonFinite)}
+        estimated=.Some(err)
+    }
+    .Ok(AdaptiveReport{value:sign*value,estimated_error:estimated,evaluations:evals,accepted_panels:accepted,unresolved_panels:unresolved,status})
+}

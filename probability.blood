@@ -1,0 +1,198 @@
+namespace bloodfin.probability
+
+@derive(Copy)
+pub enum ProbabilityError { InvalidParameters, InvalidObservation, InvalidProbability, NonFinite, PrecisionLimit }
+
+@derive(Copy)
+pub struct Normal { pub mean: f64, pub sd: f64 }
+@derive(Copy)
+pub struct Exponential { pub rate: f64 }
+@derive(Copy)
+pub struct LogNormal { pub log_mean: f64, pub log_sd: f64 }
+@derive(Copy)
+pub struct Uniform { pub lo: f64, pub hi: f64 }
+@derive(Copy)
+pub struct Bernoulli { pub success: f64 }
+
+priv fn finite(x: f64) -> Result<f64, ProbabilityError> {
+    if !x.is_finite() { return .Err(.NonFinite) }
+    .Ok(x)
+}
+priv fn valid_probability(p: f64) -> bool { p.is_finite() && p >= 0.0 && p <= 1.0 }
+priv fn valid_normal(n: Normal) -> bool { n.mean.is_finite() && n.sd.is_finite() && n.sd > 0.0 }
+priv fn valid_exponential(e: Exponential) -> bool { e.rate.is_finite() && e.rate > 0.0 }
+priv fn valid_uniform(u: Uniform) -> bool { u.lo.is_finite() && u.hi.is_finite() && u.hi > u.lo && (u.hi - u.lo).is_finite() }
+priv fn valid_lognormal(l: LogNormal) -> bool { l.log_mean.is_finite() && l.log_sd.is_finite() && l.log_sd > 0.0 }
+
+// Standardisation of finite inputs; if subtraction overflows, divide first.
+// An infinite result denotes an extreme tail, rather than an invalid input.
+priv fn standardized(x: f64, n: Normal) -> f64 {
+    let d = x - n.mean
+    if d.is_finite() { d / n.sd } else { x / n.sd - n.mean / n.sd }
+}
+priv fn standard_upper(z: f64) -> f64 { 0.5 * (z / 2.0f64.sqrt()).erfc() }
+priv fn standard_log_density(z: f64) -> f64 { -0.5 * z * z - 0.5 * (2.0 * std.f64.PI).ln() }
+
+pub fn normal_pdf(n: Normal, x: f64) -> Result<f64, ProbabilityError> {
+    if !valid_normal(n) { return .Err(.InvalidParameters) }
+    if !x.is_finite() { return .Err(.InvalidObservation) }
+    finite((standard_log_density(standardized(x, n)) - n.sd.ln()).exp())
+}
+
+pub fn normal_cdf(n: Normal, x: f64) -> Result<f64, ProbabilityError> {
+    if !valid_normal(n) { return .Err(.InvalidParameters) }
+    if !x.is_finite() { return .Err(.InvalidObservation) }
+    finite(standard_upper(-standardized(x, n)))
+}
+
+pub fn normal_survival(n: Normal, x: f64) -> Result<f64, ProbabilityError> {
+    if !valid_normal(n) { return .Err(.InvalidParameters) }
+    if !x.is_finite() { return .Err(.InvalidObservation) }
+    finite(standard_upper(standardized(x, n)))
+}
+
+// Invert the smaller tail, never 1-CDF in that tail. Search z>=0; the lower
+// and upper bounds bracket every representable positive f64 normal probability.
+// Stop only when the relative tail residual is small, or report a precision limit.
+priv fn standard_quantile(p: f64) -> Result<f64, ProbabilityError> {
+    if !valid_probability(p) || p <= 0.0 || p >= 1.0 { return .Err(.InvalidProbability) }
+    if p == 0.5 { return .Ok(0.0) }
+    let target = if p < 0.5 { p } else { 1.0 - p }
+    let lo = 0.0
+    let hi = 40.0
+    let best = 0.0
+    let best_error = 1e308
+    for _ in 0..200 {
+        let mid = lo + (hi - lo) * 0.5
+        let tail = standard_upper(mid)
+        if !tail.is_finite() { return .Err(.NonFinite) }
+        // Ratio may overflow when p is subnormal; the absolute ratio
+        // error is then infinite, and cannot become the best estimate.
+        let err = (tail / target - 1.0).abs()
+        if err < best_error {
+            best = mid
+            best_error = err
+        }
+        if err <= 2e-12 {
+            return .Ok(if p < 0.5 { -mid } else { mid })
+        }
+        if mid == lo || mid == hi { break }
+        if tail > target { lo = mid } else { hi = mid }
+    }
+    if best_error <= 1e-10 {
+        return .Ok(if p < 0.5 { -best } else { best })
+    }
+    .Err(.PrecisionLimit)
+}
+
+pub fn normal_quantile(n: Normal, p: f64) -> Result<f64, ProbabilityError> {
+    if !valid_normal(n) { return .Err(.InvalidParameters) }
+    // Fused multiply-add avoids overflow when the final location cancels
+    // an otherwise overflowing scale product.
+    match standard_quantile(p) {
+        .Ok(z) => finite(std.f64.fma(n.sd, z, n.mean)),
+        .Err(e) => .Err(e),
+    }
+}
+
+// On the support x>=0, use expm1/log1p to preserve probabilities near zero.
+pub fn exponential_pdf(e: Exponential, x: f64) -> Result<f64, ProbabilityError> {
+    if !valid_exponential(e) { return .Err(.InvalidParameters) }
+    if !x.is_finite() { return .Err(.InvalidObservation) }
+    if x < 0.0 { return .Ok(0.0) }
+    finite((e.rate.ln() - e.rate * x).exp())
+}
+pub fn exponential_cdf(e: Exponential, x: f64) -> Result<f64, ProbabilityError> {
+    if !valid_exponential(e) { return .Err(.InvalidParameters) }
+    if !x.is_finite() { return .Err(.InvalidObservation) }
+    if x <= 0.0 { return .Ok(0.0) }
+    finite(-(-e.rate * x).expm1())
+}
+pub fn exponential_survival(e: Exponential, x: f64) -> Result<f64, ProbabilityError> {
+    if !valid_exponential(e) { return .Err(.InvalidParameters) }
+    if !x.is_finite() { return .Err(.InvalidObservation) }
+    if x <= 0.0 { return .Ok(1.0) }
+    finite((-e.rate * x).exp())
+}
+pub fn exponential_quantile(e: Exponential, p: f64) -> Result<f64, ProbabilityError> {
+    if !valid_exponential(e) { return .Err(.InvalidParameters) }
+    if !valid_probability(p) || p == 1.0 { return .Err(.InvalidProbability) }
+    finite(-(-p).log1p() / e.rate)
+}
+
+// Lognormal densities use the logarithmic Jacobian rather than multiplying
+// a possibly underflowed normal density by a very large inverse x.
+pub fn lognormal_pdf(l: LogNormal, x: f64) -> Result<f64, ProbabilityError> {
+    if !valid_lognormal(l) { return .Err(.InvalidParameters) }
+    if !x.is_finite() { return .Err(.InvalidObservation) }
+    if x <= 0.0 { return .Ok(0.0) }
+    let n = Normal { mean: l.log_mean, sd: l.log_sd }
+    let logx = x.ln()
+    finite((standard_log_density(standardized(logx, n)) - n.sd.ln() - logx).exp())
+}
+pub fn lognormal_cdf(l: LogNormal, x: f64) -> Result<f64, ProbabilityError> {
+    if !valid_lognormal(l) { return .Err(.InvalidParameters) }
+    if !x.is_finite() { return .Err(.InvalidObservation) }
+    if x <= 0.0 { return .Ok(0.0) }
+    normal_cdf(Normal { mean: l.log_mean, sd: l.log_sd }, x.ln())
+}
+pub fn lognormal_survival(l: LogNormal, x: f64) -> Result<f64, ProbabilityError> {
+    if !valid_lognormal(l) { return .Err(.InvalidParameters) }
+    if !x.is_finite() { return .Err(.InvalidObservation) }
+    if x <= 0.0 { return .Ok(1.0) }
+    normal_survival(Normal { mean: l.log_mean, sd: l.log_sd }, x.ln())
+}
+pub fn lognormal_quantile(l: LogNormal, p: f64) -> Result<f64, ProbabilityError> {
+    if !valid_lognormal(l) { return .Err(.InvalidParameters) }
+    if !valid_probability(p) || p == 1.0 { return .Err(.InvalidProbability) }
+    if p == 0.0 { return .Ok(0.0) }
+    match normal_quantile(Normal { mean: l.log_mean, sd: l.log_sd }, p) {
+        .Err(e) => .Err(e),
+        .Ok(z) => {
+            let x = z.exp()
+            if x == 0.0 { return .Err(.PrecisionLimit) }
+            finite(x)
+        },
+    }
+}
+
+pub fn uniform_pdf(u: Uniform, x: f64) -> Result<f64, ProbabilityError> {
+    if !valid_uniform(u) { return .Err(.InvalidParameters) }
+    if !x.is_finite() { return .Err(.InvalidObservation) }
+    if x < u.lo || x > u.hi { return .Ok(0.0) }
+    finite(1.0 / (u.hi - u.lo))
+}
+pub fn uniform_cdf(u: Uniform, x: f64) -> Result<f64, ProbabilityError> {
+    if !valid_uniform(u) { return .Err(.InvalidParameters) }
+    if !x.is_finite() { return .Err(.InvalidObservation) }
+    if x <= u.lo { return .Ok(0.0) }
+    if x >= u.hi { return .Ok(1.0) }
+    finite((x - u.lo) / (u.hi - u.lo))
+}
+pub fn uniform_survival(u: Uniform, x: f64) -> Result<f64, ProbabilityError> {
+    if !valid_uniform(u) { return .Err(.InvalidParameters) }
+    if !x.is_finite() { return .Err(.InvalidObservation) }
+    if x <= u.lo { return .Ok(1.0) }
+    if x >= u.hi { return .Ok(0.0) }
+    finite((u.hi - x) / (u.hi - u.lo))
+}
+pub fn uniform_quantile(u: Uniform, p: f64) -> Result<f64, ProbabilityError> {
+    if !valid_uniform(u) { return .Err(.InvalidParameters) }
+    if !valid_probability(p) { return .Err(.InvalidProbability) }
+    finite(u.lo * (1.0 - p) + u.hi * p)
+}
+
+pub fn bernoulli_pmf(b: Bernoulli, x: u64) -> Result<f64, ProbabilityError> {
+    if !valid_probability(b.success) { return .Err(.InvalidParameters) }
+    .Ok(if x == 0 { 1.0 - b.success } else { if x == 1 { b.success } else { 0.0 } })
+}
+pub fn bernoulli_cdf(b: Bernoulli, x: f64) -> Result<f64, ProbabilityError> {
+    if !valid_probability(b.success) { return .Err(.InvalidParameters) }
+    if !x.is_finite() { return .Err(.InvalidObservation) }
+    .Ok(if x < 0.0 { 0.0 } else { if x < 1.0 { 1.0 - b.success } else { 1.0 } })
+}
+pub fn bernoulli_quantile(b: Bernoulli, p: f64) -> Result<u64, ProbabilityError> {
+    if !valid_probability(b.success) { return .Err(.InvalidParameters) }
+    if !valid_probability(p) { return .Err(.InvalidProbability) }
+    .Ok(if p <= 1.0 - b.success { 0 } else { 1 })
+}
