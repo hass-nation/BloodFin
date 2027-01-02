@@ -1,0 +1,45 @@
+name: Optional terminal build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install verified Blood distribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          archive="blood-0.0.28-macos-arm64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v0.0.28"
+          dir="$RUNNER_TEMP/blood-install"
+          mkdir -p "$dir"
+          cd "$dir"
+          curl -fsSL "$base/$archive" -o "$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          grep -F "  $archive" SHA256SUMS.txt > archive.sha256
+          shasum -a 256 -c archive.sha256
+          tar -xzf "$archive"
+          binary="$(find "$dir" -type f -name blood -print -quit)"
+          test -n "$binary"
+          dirname "$binary" >> "$GITHUB_PATH"
+      - name: Opt in to official UI packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Modify only the ephemeral checkout. The committed default workspace remains headless.
+          sed 's/"examples\/research"/"examples\/research", "examples\/terminal"/' workspace.blood > "$RUNNER_TEMP/workspace.blood"
+          grep -q '"examples/terminal"' "$RUNNER_TEMP/workspace.blood"
+          cp "$RUNNER_TEMP/workspace.blood" workspace.blood
+          cd examples/terminal
+          blood --version
+          blood pkg lock
+          blood check
+          blood build bloodfin_terminal.main --release -o "$RUNNER_TEMP/bloodfin-terminal"
+          test -s "$RUNNER_TEMP/bloodfin-terminal"

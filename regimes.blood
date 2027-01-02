@@ -1,0 +1,163 @@
+namespace bloodfin.regimes
+@derive(Copy)
+pub enum RegimeError{InvalidShape,InvalidProbability,InvalidParameter,NonFinite,Limit}
+pub struct Chain{priv n:u64,priv transitions:Vec<f64>}
+pub struct StationaryReport{pub distribution:Vec<f64>,pub residual:f64,pub iterations:u64,pub converged:bool}
+pub struct FilterReport{pub filtered:bloodfin.linalg.Matrix,pub predicted:bloodfin.linalg.Matrix,pub smoothed:bloodfin.linalg.Matrix,pub log_likelihood:f64,pub last:Vec<f64>}
+priv fn normalize(xs:[f64],tol:f64)->Result<Vec<f64>,RegimeError>{
+    if xs.len()==0{return .Err(.InvalidShape)}
+    let total=bloodfin.numerics.Sum.new()
+    for x in xs{
+        if !x.is_finite() || x<0.0 || x>1.0{return .Err(.InvalidProbability)}
+        if !total.add(x){return .Err(.NonFinite)}
+    }
+    let .Ok(t)=total.value()else{return .Err(.NonFinite)}
+    if t<=0.0 || (t-1.0).abs()>tol{return .Err(.InvalidProbability)}
+    let out=Vec.new<f64>()
+    for x in xs{out.push(x/t)}
+    .Ok(out)
+}
+pub fn Chain.new(n:u64,p:[f64],tol:f64)->Result<Chain,RegimeError>{
+    if n==0 || n>256 || p.len()!=n*n{return .Err(.InvalidShape)}
+    if !tol.is_finite() || tol<=0.0 || tol>1e-6{return .Err(.InvalidParameter)}
+    let data=Vec.new<f64>()
+    for i in 0..n{
+        let row=Vec.new<f64>()
+        for j in 0..n{row.push(p[i*n+j])}
+        let .Ok(w)=normalize(row,tol)else{return .Err(.InvalidProbability)}
+        for x in w{data.push(x)}
+    }
+    .Ok(Chain{n,transitions:data})
+}
+pub fn Chain.states(c:Chain)->u64{c.n}
+pub fn Chain.transition(c:Chain,i:u64,j:u64)->Option<f64>{
+    if i>=c.n || j>=c.n{return .None}
+    .Some(c.transitions[i*c.n+j])
+}
+priv fn step(c:Chain,dist:[f64])->Result<Vec<f64>,RegimeError>{
+    let out=Vec.new<f64>()
+    for j in 0..c.n{
+        let s=bloodfin.numerics.Sum.new()
+        for i in 0..c.n{if !s.add(dist[i]*c.transitions[i*c.n+j]){return .Err(.NonFinite)}}
+        let .Ok(x)=s.value()else{return .Err(.NonFinite)}
+        out.push(x.min(1.0))
+    }
+    normalize(out,1e-9)
+}
+pub fn Chain.propagate(c:Chain,initial:[f64],steps:u64)->Result<Vec<f64>,RegimeError>{
+    if initial.len()!=c.n{return .Err(.InvalidShape)}
+    if steps>100000 || steps*c.n*c.n>100000000{return .Err(.Limit)}
+    let .Ok(dist)=normalize(initial,1e-9)else{return .Err(.InvalidProbability)}
+    for t in 0..steps{
+        let .Ok(next)=step(c,dist)else{return .Err(.NonFinite)}
+        dist=next
+    }
+    .Ok(dist)
+}
+pub fn Chain.stationary(c:Chain,initial:[f64],tol:f64,max_iter:u64)->Result<StationaryReport,RegimeError>{
+    if initial.len()!=c.n{return .Err(.InvalidShape)}
+    if !tol.is_finite() || tol<=0.0 || max_iter==0 || max_iter>100000 || max_iter*c.n*c.n>100000000{return .Err(.InvalidParameter)}
+    let .Ok(d)=normalize(initial,1e-9)else{return .Err(.InvalidProbability)}
+    for t in 0..max_iter{
+        let .Ok(y)=step(c,d)else{return .Err(.NonFinite)}
+        let res=0.0f64
+        for i in 0..c.n{res=res.max((d[i]-y[i]).abs())}
+        if res<=tol{return .Ok(StationaryReport{distribution:d,residual:res,iterations:t,converged:true})}
+        for i in 0..c.n{d[i]=0.5*d[i]+0.5*y[i]}
+    }
+    let .Ok(y)=step(c,d)else{return .Err(.NonFinite)}
+    let res=0.0f64
+    for i in 0..c.n{res=res.max((d[i]-y[i]).abs())}
+    .Ok(StationaryReport{distribution:d,residual:res,iterations:max_iter,converged:res<=tol})
+}
+pub fn gaussian_filter(c:Chain,initial:[f64],means:[f64],sds:[f64],obs:[f64])->Result<FilterReport,RegimeError>{
+    let n=c.n
+    let tmax=obs.len()
+    if initial.len()!=n || means.len()!=n || sds.len()!=n || tmax==0{return .Err(.InvalidShape)}
+    if tmax>4000000/n || tmax*n*n>100000000{return .Err(.Limit)}
+    for j in 0..n{if !means[j].is_finite() || !sds[j].is_finite() || sds[j]<=0.0{return .Err(.InvalidParameter)}}
+    let .Ok(prior)=normalize(initial,1e-9)else{return .Err(.InvalidProbability)}
+    let .Ok(filtered)=bloodfin.linalg.Matrix.zeros(tmax,n)else{return .Err(.Limit)}
+    let .Ok(predicted)=bloodfin.linalg.Matrix.zeros(tmax,n)else{return .Err(.Limit)}
+    let .Ok(smoothed)=bloodfin.linalg.Matrix.zeros(tmax,n)else{return .Err(.Limit)}
+    let ll=bloodfin.numerics.Sum.new()
+    for t in 0..tmax{
+        if !obs[t].is_finite(){return .Err(.InvalidParameter)}
+        let logw=Vec.filled<f64>(n,0.0)
+        let seen=false
+        let top=0.0f64
+        for j in 0..n{
+            if predicted.set(t,j,prior[j]) is .Err(_){return .Err(.NonFinite)}
+            if prior[j]>0.0{
+                let z=(obs[t]-means[j])/sds[j]
+                let v=prior[j].ln()-sds[j].ln()-0.9189385332046727-0.5*z*z
+                if !v.is_finite(){return .Err(.NonFinite)}
+                logw[j]=v
+                if !seen || v>top{top=v
+                    seen=true}
+            }
+        }
+        if !seen{return .Err(.NonFinite)}
+        let w=Vec.filled<f64>(n,0.0)
+        let s=bloodfin.numerics.Sum.new()
+        for j in 0..n{
+            if prior[j]>0.0{w[j]=(logw[j]-top).exp()
+                if !s.add(w[j]){return .Err(.NonFinite)}}
+        }
+        let .Ok(mass)=s.value()else{return .Err(.NonFinite)}
+        if mass<=0.0 || !ll.add(top+mass.ln()){return .Err(.NonFinite)}
+        for j in 0..n{
+            w[j]=w[j]/mass
+            if filtered.set(t,j,w[j]) is .Err(_){return .Err(.NonFinite)}
+        }
+        if t+1<tmax{
+            let .Ok(p)=step(c,w)else{return .Err(.NonFinite)}
+            prior=p
+        }else{prior=w}
+    }
+    let last=prior.clone()
+    for j in 0..n{if smoothed.set(tmax-1,j,prior[j]) is .Err(_){return .Err(.NonFinite)}}
+    let t=tmax-1
+    while t>0{
+        let rev=Vec.new<f64>()
+        for i in 0..n{
+            let .Ok(fi)=filtered.get(t-1,i)else{return .Err(.NonFinite)}
+            let s=bloodfin.numerics.Sum.new()
+            for j in 0..n{
+                let .Ok(pj)=predicted.get(t,j)else{return .Err(.NonFinite)}
+                if pj>0.0{
+                    let a=(fi*c.transitions[i*n+j]/pj).min(1.0)
+                    if !s.add(a*prior[j]){return .Err(.NonFinite)}
+                }
+            }
+            let .Ok(v)=s.value()else{return .Err(.NonFinite)}
+            rev.push(v.min(1.0))
+        }
+        let .Ok(norm)=normalize(rev,1e-8)else{return .Err(.NonFinite)}
+        prior=norm
+        for j in 0..n{if smoothed.set(t-1,j,prior[j]) is .Err(_){return .Err(.NonFinite)}}
+        t-=1
+    }
+    let .Ok(l)=ll.value()else{return .Err(.NonFinite)}
+    .Ok(FilterReport{filtered,predicted,smoothed,log_likelihood:l,last})
+}
+pub fn Chain.simulate(c:Chain,start:u64,steps:u64,seed:u64)->Result<Vec<u64>,RegimeError>{
+    if start>=c.n || steps>1000000 || steps*c.n>100000000{return .Err(.InvalidParameter)}
+    let r=bloodfin.stochastic.Random.seed(seed)
+    let out=Vec.new<u64>()
+    let state=start
+    out.push(state)
+    for t in 0..steps{
+        let u=r.uniform_open()
+        let mass=0.0
+        let next=c.n-1
+        for j in 0..c.n{
+            mass=mass+c.transitions[state*c.n+j]
+            if u<mass{next=j
+                break}
+        }
+        state=next
+        out.push(state)
+    }
+    .Ok(out)
+}

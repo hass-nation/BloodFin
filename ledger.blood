@@ -1,0 +1,141 @@
+namespace bloodfin.ledger
+@derive(Copy)
+pub enum LedgerError{InvalidInput,InsufficientCash,InsufficientPosition,Overflow,InvalidMarks,Capacity}
+@derive(Copy)
+pub enum Side{Buy,Sell}
+@derive(Copy)
+pub struct Trade{pub instrument:u64,pub side:Side,pub quantity:u64,pub price:u64,pub fee:u64}
+@derive(Copy)
+pub struct Lot{pub instrument:u64,pub quantity:u64,pub price:u64}
+@derive(Copy)
+pub struct Mark{pub instrument:u64,pub price:u64}
+@derive(Copy)
+pub struct Account{pub cash:u64,pub market_value:u64,pub equity:u64,pub cost_basis:u64,pub realized_gain:u64,pub realized_loss:u64,pub fees:u64}
+pub struct Ledger{priv cash:u64,priv lots:Vec<Lot>,priv gains:u64,priv losses:u64,priv fees:u64}
+priv fn add(a:u64,b:u64)->Option<u64>{if a>18446744073709551615u64-b{.None}else{.Some(a+b)}}
+priv fn mul(a:u64,b:u64)->Option<u64>{if b>0 && a>18446744073709551615u64/b{.None}else{.Some(a*b)}}
+pub fn Ledger.new(cash:u64)->Ledger{Ledger{cash,lots:Vec.new<Lot>(),gains:0,losses:0,fees:0}}
+pub fn Ledger.cash(l:Ledger)->u64{l.cash}
+pub fn Ledger.position(l:Ledger,instrument:u64)->Result<u64,LedgerError>{
+    let n:u64=0
+    for lot in l.lots{if lot.instrument==instrument{
+        let .Some(next)=add(n,lot.quantity)else{return .Err(.Overflow)}
+        n=next
+    }}
+    .Ok(n)
+}
+// Validate all arithmetic and funding before mutating any lots or cash.
+// FIFO gross realised gains/losses exclude fees, which are tracked separately.
+pub fn Ledger.apply(mut l:Ledger,t:Trade)->Result<u64,LedgerError>{
+    if t.instrument==0 || t.quantity==0 || t.price==0{return .Err(.InvalidInput)}
+    let .Some(notional)=mul(t.quantity,t.price)else{return .Err(.Overflow)}
+    let .Some(fees)=add(l.fees,t.fee)else{return .Err(.Overflow)}
+    if t.side is .Buy{
+        let .Some(spent)=add(notional,t.fee)else{return .Err(.Overflow)}
+        if l.cash<spent{return .Err(.InsufficientCash)}
+        if l.lots.len()>=100000{return .Err(.Capacity)}
+        let .Ok(n)=l.position(t.instrument)else{return .Err(.Overflow)}
+        if add(n,t.quantity) is .None{return .Err(.Overflow)}
+        l.lots.push(Lot{instrument:t.instrument,quantity:t.quantity,price:t.price})
+        l.cash-=spent
+    }else{
+        let remaining=t.quantity
+        let basis:u64=0
+        for lot in l.lots{
+            if lot.instrument!=t.instrument || lot.quantity==0{continue}
+            let q=if lot.quantity<remaining{lot.quantity}else{remaining}
+            let .Some(cost)=mul(q,lot.price)else{return .Err(.Overflow)}
+            let .Some(next)=add(basis,cost)else{return .Err(.Overflow)}
+            basis=next
+            remaining-=q
+            if remaining==0{break}
+        }
+        if remaining>0{return .Err(.InsufficientPosition)}
+        let cash=l.cash
+        if notional>=t.fee{
+            let .Some(next)=add(cash,notional-t.fee)else{return .Err(.Overflow)}
+            cash=next
+        }else{
+            if cash<t.fee-notional{return .Err(.InsufficientCash)}
+            cash-=t.fee-notional
+        }
+        let gains=l.gains
+        let losses=l.losses
+        if notional>=basis{
+            let .Some(n)=add(gains,notional-basis)else{return .Err(.Overflow)}
+            gains=n
+        }else{
+            let .Some(n)=add(losses,basis-notional)else{return .Err(.Overflow)}
+            losses=n
+        }
+        remaining=t.quantity
+        for i in 0..l.lots.len(){
+            let lot=l.lots[i]
+            if lot.instrument!=t.instrument || lot.quantity==0{continue}
+            let q=if lot.quantity<remaining{lot.quantity}else{remaining}
+            l.lots[i]=Lot{quantity:lot.quantity-q,..lot}
+            remaining-=q
+            if remaining==0{break}
+        }
+        l.cash=cash
+        l.gains=gains
+        l.losses=losses
+    }
+    l.fees=fees
+    .Ok(l.cash)
+}
+pub fn Ledger.account(l:Ledger,marks:[Mark])->Result<Account,LedgerError>{
+    for i in 0..marks.len(){
+        if marks[i].instrument==0 || marks[i].price==0 || (i>0 && marks[i-1].instrument>=marks[i].instrument){return .Err(.InvalidMarks)}
+    }
+    let value:u64=0
+    let basis:u64=0
+    for lot in l.lots{
+        if lot.quantity==0{continue}
+        let mark:u64=0
+        for m in marks{if m.instrument==lot.instrument{mark=m.price
+            break}}
+        if mark==0{return .Err(.InvalidMarks)}
+        let .Some(v)=mul(mark,lot.quantity)else{return .Err(.Overflow)}
+        let .Some(c)=mul(lot.price,lot.quantity)else{return .Err(.Overflow)}
+        let .Some(n)=add(value,v)else{return .Err(.Overflow)}
+        let .Some(b)=add(basis,c)else{return .Err(.Overflow)}
+        value=n
+        basis=b
+    }
+    let .Some(eq)=add(l.cash,value)else{return .Err(.Overflow)}
+    .Ok(Account{cash:l.cash,market_value:value,equity:eq,cost_basis:basis,realized_gain:l.gains,realized_loss:l.losses,fees:l.fees})
+}
+@derive(Copy)
+pub struct SweepFill{pub price:u64,pub quantity:u64}
+pub struct Sweep{pub fills:Vec<SweepFill>,pub quantity:u64,pub remaining:u64,pub notional:u64,pub fee:u64}
+// Fixed displayed depth, no hidden liquidity, market impact or queue model;
+// budget including a single per-order fee is enforced for buys.
+pub fn sweep(side:Side,levels:[bloodfin.book.Level],quantity:u64,limit:Option<u64>,cash:u64,fee:u64)->Result<Sweep,LedgerError>{
+    if quantity==0 || levels.len()>100000 || limit is .Some(0){return .Err(.InvalidInput)}
+    for i in 0..levels.len(){
+        let x=levels[i]
+        if x.price==0 || x.quantity==0 || x.orders==0{return .Err(.InvalidInput)}
+        if i>0 && ((side is .Buy && levels[i-1].price>=x.price)||(side is .Sell && levels[i-1].price<=x.price)){return .Err(.InvalidInput)}
+    }
+    let fills=Vec.new<SweepFill>()
+    let remaining=quantity
+    let notional:u64=0
+    for x in levels{
+        if remaining==0{break}
+        if limit is .Some(p){if (side is .Buy && x.price>p)||(side is .Sell && x.price<p){break}}
+        let q=if remaining<x.quantity{remaining}else{x.quantity}
+        if side is .Buy{
+            if cash<=fee || cash-fee<=notional{break}
+            let affordable=(cash-fee-notional)/x.price
+            if affordable<q{q=affordable}
+        }
+        if q==0{break}
+        let .Some(n)=mul(q,x.price)else{return .Err(.Overflow)}
+        let .Some(total)=add(notional,n)else{return .Err(.Overflow)}
+        notional=total
+        remaining-=q
+        fills.push(SweepFill{price:x.price,quantity:q})
+    }
+    .Ok(Sweep{fills,quantity:quantity-remaining,remaining,notional,fee:if remaining==quantity{0}else{fee}})
+}

@@ -1,0 +1,31 @@
+namespace bloodfin.charts
+priv fn frame()->Frame{Frame{width:120.0,height:100.0,padding:10.0}}
+test "chart corners, midpoint and labelled tick values"{
+    let .Ok(r)=line([Sample{x:0.0,y:0.0},Sample{x:5.0,y:5.0},Sample{x:10.0,y:10.0}],frame(),3)else{assert false
+        return}
+    assert r.points[0].x==10.0 && r.points[0].y==90.0
+    assert r.points[1].x==60.0 && r.points[1].y==50.0
+    assert r.points[2].x==110.0 && r.points[2].y==10.0
+    assert r.y_ticks[1].value==5.0 && r.y_ticks[1].pixel==50.0
+}
+test "constant chart has nonzero finite domain and centered values"{
+    let .Ok(r)=line([Sample{x:10.0,y:20.0}],frame(),5)else{assert false
+        return}
+    assert r.x_axis.low<10.0 && r.x_axis.high>10.0 && r.y_axis.low<20.0 && r.y_axis.high>20.0
+    assert (r.points[0].x-60.0).abs()<1e-12 && (r.points[0].y-50.0).abs()<1e-12
+}
+test "extreme finite range normalizes without width overflow"{
+    let .Ok(r)=line([Sample{x:-1e308,y:-1e308},Sample{x:0.0,y:0.0},Sample{x:1e308,y:1e308}],frame(),5)else{assert false
+        return}
+    assert r.points[0].x==10.0 && r.points[2].x==110.0 && r.points[1].y==50.0
+    for t in r.y_ticks{assert t.value.is_finite()}
+}
+test "invalid viewport and non-monotone samples rejected"{
+    assert line([Sample{x:1.0,y:2.0}],Frame{width:20.0,height:20.0,padding:10.0},5) is .Err(.InvalidViewport)
+    assert line([Sample{x:1.0,y:2.0},Sample{x:1.0,y:3.0}],frame(),5) is .Err(.InvalidData)
+}
+test "envelope preserves extrema, order and endpoints"{
+    let .Ok(r)=envelope([Sample{x:0.0,y:0.0},Sample{x:1.0,y:1.0},Sample{x:2.0,y:100.0},Sample{x:3.0,y:-50.0},Sample{x:4.0,y:0.0},Sample{x:5.0,y:10.0}],1)else{assert false
+        return}
+    assert r.len()==4 && r[0].x==0.0 && r[1].y==100.0 && r[2].y== -50.0 && r[3].x==5.0
+}

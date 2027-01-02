@@ -1,0 +1,84 @@
+namespace bloodfin.walkforward
+@derive(Copy)
+pub enum EvaluationError{InvalidConfig,InvalidData,InsufficientHistory,BacktestFailure,NonFinite}
+@derive(Copy)
+pub struct Candidate{pub fast:u64,pub slow:u64,pub quantity:u64}
+@derive(Copy)
+pub struct Config{pub train:u64,pub test_size:u64,pub expanding:bool,pub max_folds:u64,pub execution:bloodfin.backtest.Config}
+@derive(Copy)
+pub struct Metrics{pub total_return:f64,pub max_drawdown:f64,pub mean_return:f64,pub return_sd:f64,pub sharpe_unannualized:Option<f64>,pub trades:u64}
+@derive(Copy)
+pub struct Fold{pub train_start:u64,pub test_start:u64,pub test_end:u64,pub selected:u64,pub training_return:f64,pub testing:Metrics}
+pub struct Report{pub folds:Vec<Fold>,pub compounded_independent_return:f64,pub positive_folds:u64,pub evaluated_bars:u64}
+pub fn metrics(r:bloodfin.backtest.Report)->Result<Metrics,EvaluationError>{
+    if r.points.len()==0 || r.points[0].equity==0{return .Err(.InvalidData)}
+    let initial=r.points[0].equity.to_f64()
+    let peak=initial
+    let maxdd=0.0f64
+    let mean=0.0f64
+    let m2=0.0f64
+    let n:u64=0
+    for i in 0..r.points.len(){
+        let v=r.points[i].equity.to_f64()
+        if v>peak{peak=v}
+        let d=(peak-v)/peak
+        if d>maxdd{maxdd=d}
+        if i>0{
+            let previous=r.points[i-1].equity
+            if previous==0{return .Err(.InvalidData)}
+            let z=v/previous.to_f64()-1.0
+            n+=1
+            let delta=z-mean
+            mean+=delta/n.to_f64()
+            m2+=delta*(z-mean)
+        }
+    }
+    let sd=if n>1{(m2/(n-1).to_f64()).max(0.0).sqrt()}else{0.0}
+    let sharpe:Option<f64>=if sd>0.0{.Some(mean/sd)}else{.None}
+    .Ok(Metrics{total_return:r.points[r.points.len()-1].equity.to_f64()/initial-1.0,max_drawdown:maxdd,mean_return:mean,return_sd:sd,sharpe_unannualized:sharpe,trades:r.fills.len()})
+}
+// Select only by training-period terminal return; stable index tie break.
+// Out-of-sample fold has fresh cash, no inherited position, and a signal
+// from the last training close. It cannot place an order before test starts.
+pub fn run(bars:[bloodfin.marketdata.Bar],candidates:[Candidate],cfg:Config)->Result<Report,EvaluationError>{
+    if bloodfin.marketdata.validate_bars(bars) is .Err(_){return .Err(.InvalidData)}
+    if cfg.train<2 || cfg.test_size==0 || cfg.max_folds==0 || cfg.max_folds>1000 || candidates.len()==0 || candidates.len()>128{return .Err(.InvalidConfig)}
+    if cfg.train>=bars.len() || cfg.test_size>bars.len()-cfg.train{return .Err(.InsufficientHistory)}
+    for c in candidates{if c.fast==0 || c.fast>=c.slow || c.slow>cfg.train || c.quantity==0{return .Err(.InvalidConfig)}}
+    let folds=Vec.new<Fold>()
+    let start=cfg.train
+    let wealth=1.0f64
+    let positive:u64=0
+    let tested:u64=0
+    let work:u64=0
+    while cfg.test_size<=bars.len()-start && folds.len()<cfg.max_folds{
+        let train_start=if cfg.expanding{0}else{start-cfg.train}
+        let train=bars[train_start..start]
+        let cost=train.len()*(candidates.len()+1)+cfg.test_size
+        if cost>100000000-work{return .Err(.InvalidConfig)}
+        work+=cost
+        let chosen:u64=0
+        let best=-2.0f64
+        for i in 0..candidates.len(){
+            let c=candidates[i]
+            let .Ok(targets)=bloodfin.backtest.sma_targets(train,c.fast,c.slow,c.quantity)else{return .Err(.BacktestFailure)}
+            let .Ok(r)=bloodfin.backtest.run(train,targets,cfg.execution)else{return .Err(.BacktestFailure)}
+            let .Ok(m)=metrics(r)else{return .Err(.BacktestFailure)}
+            if m.total_return>best{best=m.total_return
+                chosen=i}
+        }
+        let end=start+cfg.test_size
+        let c=candidates[chosen]
+        let .Ok(targets)=bloodfin.backtest.sma_targets(bars[train_start..end],c.fast,c.slow,c.quantity)else{return .Err(.BacktestFailure)}
+        let .Ok(r)=bloodfin.backtest.run(bars[start-1..end],targets[start-1-train_start..end-train_start],cfg.execution)else{return .Err(.BacktestFailure)}
+        let .Ok(m)=metrics(r)else{return .Err(.BacktestFailure)}
+        wealth*=1.0+m.total_return
+        if !wealth.is_finite(){return .Err(.NonFinite)}
+        if m.total_return>0.0{positive+=1}
+        tested+=cfg.test_size
+        folds.push(Fold{train_start,test_start:start,test_end:end,selected:chosen,training_return:best,testing:m})
+        start=end
+    }
+    .Ok(Report{folds,compounded_independent_return:wealth-1.0,positive_folds:positive,evaluated_bars:tested})
+}
+

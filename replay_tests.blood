@@ -1,0 +1,37 @@
+namespace bloodfin.replay
+priv fn l(id:u64,side:bloodfin.book.Side,price:u64,quantity:u64)->bloodfin.book.Request{
+    bloodfin.book.Request{id,side,price,quantity,kind:.Limit,tif:.GTC}
+}
+test "same timestamp stable sequence and microstructure snapshots"{
+    let e=[Event{timestamp:1,action:.Submit(l(1,.Buy,100,3))},Event{timestamp:1,action:.Submit(l(2,.Sell,102,1))},Event{timestamp:2,action:.Submit(l(3,.Buy,102,1))}]
+    let .Ok(r)=run(e,20)else{assert false
+        return}
+    assert r.snapshots.len()==3 && r.snapshots[0].spread is .None
+    assert r.snapshots[1].spread is .Some(2)
+    assert (r.snapshots[1].midpoint??0.0)==101.0
+    assert (r.snapshots[1].imbalance??0.0)==0.5
+    assert (r.snapshots[1].microprice??0.0)==101.5
+    assert r.total_volume==1 && (r.vwap??0.0)==102.0
+    assert r.fills[0].ordinal==2 && r.fills[0].fill.maker==2
+}
+test "replay weighted trade prices and cancellations"{
+    let e=[Event{timestamp:10,action:.Submit(l(1,.Sell,100,2))},Event{timestamp:11,action:.Submit(l(2,.Sell,104,3))},Event{timestamp:12,action:.Submit(l(3,.Buy,104,4))},Event{timestamp:13,action:.Cancel(2)}]
+    let .Ok(r)=run(e,20)else{assert false
+        return}
+    assert r.total_volume==4 && (r.vwap??0.0)==102.0
+    assert r.fills.len()==2 && r.live_orders.len()==0
+}
+test "chronology and nonexistent cancellations fail"{
+    let e=[Event{timestamp:2,action:.Submit(l(1,.Buy,100,1))},Event{timestamp:1,action:.Cancel(1)}]
+    assert run(e,20) is .Err(.InvalidOrder)
+    assert run([Event{timestamp:1,action:.Cancel(1)}],20) is .Err(.BookFailure)
+}
+test "reduction visible and no trades means absent vwap"{
+    let e=[Event{timestamp:1,action:.Submit(l(1,.Buy,100,5))},Event{timestamp:2,action:.Reduce(1,2)}]
+    let .Ok(r)=run(e,20)else{assert false
+        return}
+    assert r.vwap is .None && r.total_volume==0
+    let .Some(b)=r.snapshots[1].bid else{assert false
+        return}
+    assert b.quantity==2
+}

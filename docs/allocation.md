@@ -1,0 +1,9 @@
+# Risk budgeting and covariance conditioning
+
+risk_contributions computes variance w'Cw, volatility sqrt(w'Cw), marginal volatility Cw/volatility, and Euler contributions w_i*(Cw)_i to variance and w_i*(Cw)_i/volatility to volatility. Fractions are variance contributions divided by total variance. Signed positions are permitted for this diagnostic; hedges can have negative contributions. A zero-variance portfolio has undefined fractions and is refused.
+
+risk_budget solves the positive risk-budget problem for strictly positive normalized budgets. Minimise the strictly convex objective 0.5*x'C*x - sum(b_i log(x_i)) over x_i>0; its first-order condition is x_i*(Cx)_i=b_i. Cyclic exact coordinate updates solve a quadratic for each x_i and use the positive root, rationalised when the cross term is positive. Normalise x to portfolio weights after a sweep. This produces target fractions rather than a return-optimised allocation. Convergence uses the maximum absolute error between measured and target fractions; iteration limits are explicit. No zero-budget assets, short positions, turnover/capital constraints or expected-return objective in this solver.
+
+The covariance input is positive definite, validated with scaled Cholesky. condition_covariance explicitly shrinks off-diagonals toward zero and adds an absolute diagonal ridge; input symmetry is required, and the conditioned output must be positive definite. No automatic inference of shrinkage or ridge is claimed. Mathematical reference: Spinu, *An Algorithm for Computing Risk Parity Weights* (2013), DOI 10.2139/ssrn.2297383. Code implemented independently from the objective's coordinate first-order conditions.
+
+Tests cover diagonal analytical inverse volatility and unequal budget formulas, correlated risk allocation, signed hedge contributions, covariance repair, invalid budget and iteration limit. These are research computations, not personal investment advice.

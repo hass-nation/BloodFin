@@ -1,0 +1,9 @@
+# Market data and persistent representation
+
+Bar, Quote, Trade use integer ticks, quantity units, instrument ID and caller-defined monotonically ordered timestamp units. Bars must be single-instrument and strictly increasing; low/high encompass open/close. Bid/ask quote requires positive sizes and noncrossed prices; trades require positive ticks and size. No implicit conversion to floats, exchange timezone or tick-size inference.
+
+CSV uses exact header time,instrument,open,high,low,close,volume, unsigned decimal fields, LF or CRLF, no quotes/whitespace/empty rows. The parser rejects malformed numbers, overflow, duplicate/out-of-order bars and mismatched instruments. It is deliberately a canonical numeric schema rather than a general CSV parser. Binary BFBAR001 is 8-byte magic, 8-byte little-endian count, 7 little-endian u64 values per record, trailing 8-byte FNV-1a checksum over preceding bytes. Bounds and exact file length checked before allocating; checksum is accidental-corruption detection, not cryptographic authentication. No compression or schema migration.
+
+save_bars/load_bars explicitly require std.sys.Fs; writes use Blood's atomic replacement routine and reads use bounded regular-file no-follow, maximum 56,000,024 bytes. These are opt-in effectful operations, not dependencies of pure pricing. Caller controls paths and permissions. No claim of crash durability beyond the supplied filesystem API. Six pure VM tests passed; one MemFs integration test typechecks but the VM refused host effects; tagged native-only for native CI, not recorded as passed. Native CI must run all tests; VM command uses --skip-tag native-only.
+
+Audit bounds: input at most 148,000,064 CSV bytes, one million rows, no more than six commas per data row; overflow classification preserved in every field.

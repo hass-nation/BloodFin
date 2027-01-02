@@ -1,0 +1,39 @@
+namespace bloodfin.workspaces
+test "pricing view matches core and recovers observed volatility"{
+    let p=bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:0.2}
+    let .Some(v)=bloodfin.pricing.price(.Call,p)else{assert false
+        return}
+    let .Ok(r)=pricing_view(.Call,p,[90.0f64,100.0,110.0],.Some(v),5.0,1e-10)else{assert false
+        return}
+    assert r.base_price==v && r.prices[1].y==v
+    assert ((r.implied_vol??0.0)-0.2).abs()<1e-7
+    assert r.prices[0].y<r.prices[1].y && r.prices[1].y<r.prices[2].y && r.deltas.len()==3
+    assert pricing_view(.Call,p,[100.0f64,90.0],.None,5.0,1e-10) is .Err(.InvalidGrid)
+}
+test "curve view zero rates and discount factors match flat curve"{
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{assert false
+        return}
+    let .Ok(d)=bloodfin.time.Date.new(2025,1,1)else{assert false
+        return}
+    let .Ok(c)=bloodfin.curves.Curve.new(a,.ThirtyE360,[d],[(-0.05f64).exp()])else{assert false
+        return}
+    let .Ok(r)=curve_view(c,[0.0f64,0.5,1.0])else{assert false
+        return}
+    assert r.discounts[0].y==1.0 && r.zero_rates.len()==2
+    assert (r.zero_rates[0].y-0.05).abs()<1e-12
+    assert curve_view(c,[2.0f64]) is .Err(.ModelFailure)
+}
+test "frontier retains solver status and scatter values"{
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[0.04f64,0.0,0.0,0.09])else{assert false
+        return}
+    let .Ok(r)=frontier_view(c,[0.05f64,0.1],[0.0f64,0.0],[1.0f64,1.0],[1.0f64,10.0],1e-8,1000)else{assert false
+        return}
+    assert r.solutions.len()==2 && r.risk_return.len()==2
+    assert (r.risk_return[0].x*r.risk_return[0].x-r.solutions[0].variance).abs()<1e-12
+}
+test "risk dashboard drawdown and tail risk match manual references"{
+    let .Ok(r)=risk_view([1.0f64,2.0,3.0,4.0],[100.0f64,120.0,90.0,130.0],0.625)else{assert false
+        return}
+    assert r.tail.var==3.0 && (r.tail.expected_shortfall-11.0/3.0).abs()<1e-12
+    assert r.drawdown.max_drawdown==0.25 && r.underwater[2].y== -0.25 && r.underwater[3].y==0.0
+}

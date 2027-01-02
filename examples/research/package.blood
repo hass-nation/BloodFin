@@ -1,0 +1,7 @@
+Package {
+    name: "bloodfin_research_example"
+    version: "0.1.0"
+    entry: "bloodfin_research_example.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "bloodfin", source: .Path { path: "../.." }, caps: [] }]
+}

@@ -1,0 +1,55 @@
+namespace bloodfin.ledger
+priv fn trade(i:u64,s:Side,q:u64,p:u64,f:u64)->Trade{Trade{instrument:i,side:s,quantity:q,price:p,fee:f}}
+test "FIFO partial close and multi-instrument reconciliation"{
+    let l=Ledger.new(10000)
+    assert l.apply(trade(1,.Buy,10,100,2)) is .Ok(8998)
+    assert l.apply(trade(1,.Buy,5,120,2)) is .Ok(8396)
+    assert l.apply(trade(2,.Buy,3,50,1)) is .Ok(8245)
+    assert l.apply(trade(1,.Sell,12,110,3)) is .Ok(9562)
+    let .Ok(a)=l.account([Mark{instrument:1,price:130},Mark{instrument:2,price:40}])else{assert false
+        return}
+    assert a.cost_basis==510 && a.market_value==510 && a.equity==10072
+    assert a.realized_gain==80 && a.realized_loss==0 && a.fees==8
+    assert l.position(1) is .Ok(3)
+}
+test "rejected trade leaves cash inventory and attribution unchanged"{
+    let l=Ledger.new(100)
+    assert l.apply(trade(1,.Buy,2,40,1)) is .Ok(19)
+    assert l.apply(trade(1,.Sell,3,50,0)) is .Err(.InsufficientPosition)
+    assert l.apply(trade(2,.Buy,1,30,0)) is .Err(.InsufficientCash)
+    assert l.apply(trade(1,.Buy,18446744073709551615u64,2,0)) is .Err(.Overflow)
+    assert l.cash()==19 && l.position(1) is .Ok(2)
+    let .Ok(a)=l.account([Mark{instrument:1,price:40}])else{assert false
+        return}
+    assert a.equity==99 && a.realized_gain==0 && a.realized_loss==0 && a.fees==1
+}
+test "loss and fee accounting independent of marks"{
+    let l=Ledger.new(1000)
+    assert l.apply(trade(1,.Buy,2,100,5)) is .Ok(_)
+    assert l.apply(trade(1,.Sell,2,80,5)) is .Ok(_)
+    let .Ok(a)=l.account([])else{assert false
+        return}
+    assert a.equity==950 && a.realized_loss==40 && a.fees==10
+}
+test "marks require unique ordered ids and open instruments"{
+    let l=Ledger.new(100)
+    assert l.apply(trade(1,.Buy,1,50,0)) is .Ok(_)
+    assert l.account([]) is .Err(.InvalidMarks)
+    assert l.account([Mark{instrument:1,price:50},Mark{instrument:1,price:60}]) is .Err(.InvalidMarks)
+}
+test "sweep consumes best displayed price subject to budget and limit"{
+    let levels=[bloodfin.book.Level{price:100,quantity:3,orders:1},bloodfin.book.Level{price:105,quantity:6,orders:2},bloodfin.book.Level{price:110,quantity:3,orders:1}]
+    let .Ok(s)=sweep(.Buy,levels,10,.Some(105),520,5)else{assert false
+        return}
+    assert s.quantity==5 && s.remaining==5 && s.notional==510 && s.fee==5 && s.fills.len()==2
+    let .Ok(z)=sweep(.Buy,levels,4,.Some(99),1000,5)else{assert false
+        return}
+    assert z.quantity==0 && z.fee==0
+}
+test "sell sweep uses descending bids and rejects invalid book ordering"{
+    let levels=[bloodfin.book.Level{price:105,quantity:2,orders:1},bloodfin.book.Level{price:100,quantity:5,orders:2}]
+    let .Ok(s)=sweep(.Sell,levels,4,.Some(100),0,2)else{assert false
+        return}
+    assert s.notional==410 && s.quantity==4
+    assert sweep(.Buy,levels,4,.None,1000,2) is .Err(.InvalidInput)
+}

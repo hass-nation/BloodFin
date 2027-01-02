@@ -1,0 +1,65 @@
+namespace bloodfin.regimes
+priv fn near(a:f64,b:f64,tol:f64)->bool{(a-b).abs()<tol}
+test "two-step distribution and stationary analytic solution"{
+    let .Ok(c)=Chain.new(2,[0.8f64,0.2,0.3,0.7],1e-12)else{assert false
+        return}
+    let .Ok(x)=c.propagate([1.0f64,0.0],2)else{assert false
+        return}
+    assert near(x[0],0.7,1e-12) && near(x[1],0.3,1e-12)
+    let .Ok(r)=c.stationary([1.0f64,0.0],1e-10,1000)else{assert false
+        return}
+    assert r.converged && near(r.distribution[0],0.6,1e-9) && r.residual<=1e-10
+}
+test "lazy iteration handles periodic chain and reducible initial dependence"{
+    let .Ok(c)=Chain.new(2,[0.0f64,1.0,1.0,0.0],1e-12)else{assert false
+        return}
+    let .Ok(r)=c.stationary([1.0f64,0.0],1e-12,10)else{assert false
+        return}
+    assert r.converged && near(r.distribution[0],0.5,1e-12)
+    let .Ok(d)=Chain.new(2,[1.0f64,0.0,0.0,1.0],1e-12)else{assert false
+        return}
+    let .Ok(a)=d.stationary([0.25f64,0.75],1e-12,10)else{assert false
+        return}
+    assert a.converged && near(a.distribution[0],0.25,1e-12)
+}
+test "Gaussian filtering and smoothing against enumerated two observation paths"{
+    let .Ok(c)=Chain.new(2,[0.8f64,0.2,0.3,0.7],1e-12)else{assert false
+        return}
+    let .Ok(r)=gaussian_filter(c,[0.5f64,0.5],[0.0f64,2.0],[1.0f64,1.0],[0.0f64,2.0])else{assert false
+        return}
+    let a=(-2.0f64).exp()
+    let w00=0.5*0.8*a
+    let w01=0.5*0.2
+    let w10=0.5*a*0.3*a
+    let w11=0.5*a*0.7
+    let z=w00+w01+w10+w11
+    assert near(r.last[0],(w00+w10)/z,1e-12)
+    let .Ok(sm)=r.smoothed.get(0,0)else{assert false
+        return}
+    assert near(sm,(w00+w01)/z,1e-12)
+    assert near(r.log_likelihood,z.ln()-1.8378770664093453,1e-12)
+}
+test "log filtering avoids underflow in extreme emissions"{
+    let .Ok(c)=Chain.new(2,[0.5f64,0.5,0.5,0.5],1e-12)else{assert false
+        return}
+    let .Ok(r)=gaussian_filter(c,[0.5f64,0.5],[0.0f64,1.0],[1.0f64,1.0],[1000.0f64,1000.0])else{assert false
+        return}
+    assert r.log_likelihood.is_finite() && r.last[1]>0.999999
+}
+test "seeded chain simulation and deterministic transition"{
+    let .Ok(c)=Chain.new(2,[0.0f64,1.0,1.0,0.0],1e-12)else{assert false
+        return}
+    let .Ok(v)=c.simulate(0,6,1)else{assert false
+        return}
+    assert v.len()==7
+    for i in 0..v.len(){assert v[i]==i%2}
+}
+test "invalid transitions and iteration limit"{
+    assert Chain.new(2,[0.8f64,0.3,0.3,0.7],1e-12) is .Err(.InvalidProbability)
+    let .Ok(c)=Chain.new(2,[0.99f64,0.01,0.01,0.99],1e-12)else{assert false
+        return}
+    let .Ok(r)=c.stationary([1.0f64,0.0],1e-14,1)else{assert false
+        return}
+    assert !r.converged
+    assert gaussian_filter(c,[0.5f64,0.5],[0.0f64,2.0],[1.0f64,0.0],[0.0f64]) is .Err(.InvalidParameter)
+}

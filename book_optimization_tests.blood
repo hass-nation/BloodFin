@@ -1,0 +1,44 @@
+namespace bloodfin.book
+test "ranked sweep matches independent repeated minimum on shuffled depth"{
+    let .Ok(b)=Book.new(300)else{assert false
+        return}
+    let prices=Vec.new<u64>()
+    let used=Vec.new<bool>()
+    for i in 0..127{
+        let price=100+(i*43)%17
+        prices.push(price)
+        used.push(false)
+        assert b.submit(Request{id:i+1,side:.Sell,kind:.Limit,tif:.GTC,price,quantity:1}) is .Ok(_)
+    }
+    let .Ok(levels)=b.levels(.Sell)else{assert false
+        return}
+    assert levels.len()==17
+    let volume:u64=0
+    for i in 0..levels.len(){
+        assert levels[i].price==100+i
+        volume+=levels[i].quantity
+    }
+    assert volume==127
+    let .Ok(x)=b.submit(Request{id:128,side:.Buy,kind:.Market,tif:.IOC,price:0,quantity:127})else{assert false
+        return}
+    assert x.fills.len()==127
+    for f in x.fills{
+        let best:u64=127
+        for i in 0..prices.len(){
+            if !used[i] && (best==127 || prices[i]<prices[best]){best=i}
+        }
+        assert f.maker==best+1 && f.price==prices[best]
+        used[best]=true
+    }
+}
+test "ranked aggregation detects integer overflow without modifying orders"{
+    let .Ok(b)=Book.new(8)else{assert false
+        return}
+    assert b.submit(Request{id:1,side:.Buy,kind:.Limit,tif:.GTC,price:100,quantity:18446744073709551615u64}) is .Ok(_)
+    assert b.submit(Request{id:2,side:.Buy,kind:.Limit,tif:.GTC,price:100,quantity:1}) is .Ok(_)
+    assert b.levels(.Buy) is .Err(.Overflow)
+    assert b.cancel(2) is .Ok(1)
+    let .Ok(a)=b.levels(.Buy)else{assert false
+        return}
+    assert a[0].quantity==18446744073709551615u64
+}

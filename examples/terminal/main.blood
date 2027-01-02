@@ -1,0 +1,151 @@
+namespace bloodfin_terminal
+@derive(Copy,Eq)
+pub enum Msg{Pricing,Curve,Portfolio,Risk,Book,Backtest,SpotDown,SpotUp,VolDown,VolUp,Previous,Next}
+@derive(Copy)
+pub enum Panel{Pricing,Curve,Portfolio,Risk,Book,Backtest}
+@derive(Copy)
+pub struct State{panel:Panel=.Pricing,spot:f64=100.0,vol:f64=0.2,index:u64=0}
+priv fn bar(t:u64,p:u64)->bloodfin.marketdata.Bar{
+    bloodfin.marketdata.Bar{time:t,instrument:1,open:p,high:p,low:p,close:p,volume:100}
+}
+priv fn order(id:u64,s:bloodfin.book.Side,p:u64,q:u64)->bloodfin.book.Request{
+    bloodfin.book.Request{id,side:s,kind:.Limit,tif:.GTC,price:p,quantity:q}
+}
+priv fn label(mut v:ui.View<Msg>,key:str,value:str){
+    let st=v.style(ui.Style{color:.Some(ui.Color.from_rgb(0xcbd5e1u32,1.0)),font:ui.Font{size_pt:15.0}})
+    v.text(key,value,st)
+}
+priv fn plot(mut v:ui.View<Msg>,samples:[bloodfin.charts.Sample],caption:str){
+    label(mut v,"axis-title",caption)
+    let .Ok(p)=bloodfin.charts.line(samples,bloodfin.charts.Frame{width:640.0,height:260.0,padding:24.0},5)else{
+        label(mut v,"chart-error","No valid chart data")
+        return
+    }
+    label(mut v,"range","X: ${p.x_axis.low} to ${p.x_axis.high} | Y: ${p.y_axis.low} to ${p.y_axis.high}")
+    v.canvas("chart",ui.Size{w:640.0,h:260.0}){mut c,_time=>
+        let axis=ui.canvas.StrokeStyle{width:1.0,ink:ui.Color.from_rgb(0x475569u32,1.0)}
+        let line=ui.canvas.StrokeStyle{width:2.0,ink:ui.Color.from_rgb(0x38bdf8u32,1.0)}
+        for tick in p.y_ticks{
+            let y=tick.pixel.to_f32()
+            c.line(ui.canvas.Pt{x:24.0,y},ui.canvas.Pt{x:616.0,y},axis)
+        }
+        for i in 1..p.points.len(){
+            let a=p.points[i-1]
+            let b=p.points[i]
+            c.line(ui.canvas.Pt{x:a.x.to_f32(),y:a.y.to_f32()},ui.canvas.Pt{x:b.x.to_f32(),y:b.y.to_f32()},line)
+        }
+    }
+}
+priv fn pricing(s:State,mut v:ui.View<Msg>){
+    let p=bloodfin.pricing.European{spot:s.spot,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:s.vol}
+    let .Ok(r)=bloodfin.workspaces.pricing_view(.Call,p,[60.0f64,80.0,100.0,120.0,140.0],.None,5.0,1e-10)else{label(mut v,"error","Invalid pricing inputs")
+        return}
+    label(mut v,"inputs","European call | spot ${s.spot} | volatility ${s.vol} | strike 100")
+    label(mut v,"price","Model value: ${r.base_price}")
+    if r.greeks is .Some(g){label(mut v,"greeks","Delta ${g.delta} | Gamma ${g.gamma} | Vega ${g.vega}")}
+    v.row("controls",ui.Box{gap:8.0}){mut v=>
+        v.button("sd","Spot -5",.SpotDown)
+        v.button("su","Spot +5",.SpotUp)
+        v.button("vd","Vol -1 pp",.VolDown)
+        v.button("vu","Vol +1 pp",.VolUp)
+    }
+    plot(mut v,r.prices,"Option price (currency units) vs spot (currency units)")
+}
+priv fn curve(mut v:ui.View<Msg>){
+    let .Ok(a)=bloodfin.time.Date.new(2024,1,1)else{return}
+    let .Ok(d1)=bloodfin.time.Date.new(2025,1,1)else{return}
+    let .Ok(d2)=bloodfin.time.Date.new(2026,1,1)else{return}
+    let .Ok(c)=bloodfin.curves.Curve.new(a,.ThirtyE360,[d1,d2],[0.95f64,0.90])else{return}
+    let .Ok(r)=bloodfin.workspaces.curve_view(c,[0.0f64,0.25,0.5,1.0,1.5,2.0])else{return}
+    label(mut v,"curve","Synthetic discount factors | 30E/360 | log-linear interpolation")
+    plot(mut v,r.discounts,"Discount factor vs maturity (years)")
+}
+priv fn portfolio(mut v:ui.View<Msg>){
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[0.04f64,0.0,0.0,0.09])else{return}
+    let .Ok(r)=bloodfin.workspaces.frontier_view(c,[0.05f64,0.1],[0.0f64,0.0],[1.0f64,1.0],[10.0f64,5.0,2.0,1.0],1e-8,1000)else{return}
+    label(mut v,"portfolio","Two synthetic assets | long-only mean-variance")
+    for i in 0..r.solutions.len(){
+        let a=r.solutions[i]
+        v.col_ix(i,ui.Box{gap:4.0}){mut v=>
+            label(mut v,"weights","Weights: ${a.weights[0]} / ${a.weights[1]} | expected return ${a.expected_return}")
+            label(mut v,"risk","Variance ${a.variance} | stationarity ${a.stationarity}")
+        }
+    }
+}
+priv fn risk(mut v:ui.View<Msg>){
+    let .Ok(r)=bloodfin.workspaces.risk_view([1.0f64,2.0,3.0,4.0],[100.0f64,120.0,90.0,130.0],0.625)else{return}
+    label(mut v,"risk","Synthetic losses | VaR ${r.tail.var} | ES ${r.tail.expected_shortfall}")
+    label(mut v,"dd","Maximum drawdown fraction: ${r.drawdown.max_drawdown}")
+    plot(mut v,r.underwater,"Drawdown fraction vs observation")
+}
+priv fn navigation(mut v:ui.View<Msg>,i:u64){
+    label(mut v,"index","Event ${i+1} of 4")
+    v.row("nav",ui.Box{gap:8.0}){mut v=>
+        v.button("prev","Previous",.Previous)
+        v.button("next","Next",.Next)
+    }
+}
+priv fn backtest(s:State,mut v:ui.View<Msg>){
+    let bars=[bar(1,100),bar(2,120),bar(3,140),bar(4,130)]
+    let .Ok(r)=bloodfin.backtest.run(bars,[Option.Some(2u64),.Some(2),.Some(0),.None],bloodfin.backtest.Config{initial_cash:1000,fee:1,slippage_ticks:1,participation_bps:10000})else{return}
+    let .Ok(q)=bloodfin.inspector.backtest_at(r,bloodfin.inspector.Cursor{index:s.index,length:4,playing:false,stride:1})else{return}
+    navigation(mut v,s.index)
+    label(mut v,"account","Cash ${q.point.cash} | position ${q.point.position} | equity ${q.point.equity}")
+    label(mut v,"fills","Executed fills: ${q.fills.len()}")
+    plot(mut v,q.equity,"Equity (tick-lot units) vs bar ordinal")
+}
+priv fn book(s:State,mut v:ui.View<Msg>){
+    let e=[bloodfin.replay.Event{timestamp:1,action:.Submit(order(1,.Buy,100,3))},bloodfin.replay.Event{timestamp:1,action:.Submit(order(2,.Sell,102,3))},bloodfin.replay.Event{timestamp:2,action:.Submit(order(3,.Buy,102,1))},bloodfin.replay.Event{timestamp:3,action:.Reduce(2,1)}]
+    let .Ok(r)=bloodfin.replay.run(e,10)else{return}
+    let .Ok(q)=bloodfin.inspector.book_at(r,bloodfin.inspector.Cursor{index:s.index,length:4,playing:false,stride:1})else{return}
+    navigation(mut v,s.index)
+    if q.snapshot.bid is .Some(b){label(mut v,"bid","Bid ${b.price} x ${b.quantity}")}
+    if q.snapshot.ask is .Some(a){label(mut v,"ask","Ask ${a.price} x ${a.quantity}")}
+    label(mut v,"fills","Executed fills: ${q.fills.len()}")
+    if q.microprice.len()>0{plot(mut v,q.microprice,"Microprice (ticks) vs event ordinal")}
+}
+priv fn draw(s:State,mut v:ui.View<Msg>){
+    v.col("body",ui.Box{gap:14.0,pad:ui.Insets.all(20.0)}){mut v=>
+        let title=v.style(ui.Style{color:.Some(ui.Color.from_rgb(0xffffffu32,1.0)),font:ui.Font{size_pt:26.0}})
+        v.text("title","BloodFin Research",title)
+        label(mut v,"status","Synthetic data | research only | no live trading")
+        v.row("tabs",ui.Box{gap:8.0}){mut v=>
+            v.button("price","Pricing",.Pricing)
+            v.button("curve","Curve",.Curve)
+            v.button("portfolio","Portfolio",.Portfolio)
+            v.button("risk","Risk",.Risk)
+            v.button("book","Order book",.Book)
+            v.button("test","Backtest",.Backtest)
+        }
+        match s.panel{
+            .Pricing=>pricing(s,mut v),
+            .Curve=>curve(mut v),
+            .Portfolio=>portfolio(mut v),
+            .Risk=>risk(mut v),
+            .Book=>book(s,mut v),
+            .Backtest=>backtest(s,mut v)
+        }
+    }
+}
+priv fn update(mut s:State,move msg:Msg,mut _cmds:ui.Cmds<Msg>){
+    match msg{
+        .Pricing=>{s.panel=.Pricing},
+        .Curve=>{s.panel=.Curve},
+        .Portfolio=>{s.panel=.Portfolio},
+        .Risk=>{s.panel=.Risk},
+        .Book=>{s.panel=.Book
+            s.index=0},
+        .Backtest=>{s.panel=.Backtest
+            s.index=0},
+        .SpotDown=>{s.spot=(s.spot-5.0).max(5.0)},
+        .SpotUp=>{s.spot=(s.spot+5.0).min(1000.0)},
+        .VolDown=>{s.vol=(s.vol-0.01).max(0.01)},
+        .VolUp=>{s.vol=(s.vol+0.01).min(2.0)},
+        .Previous=>{if s.index>0{s.index-=1}},
+        .Next=>{if s.index<3{s.index+=1}}
+    }
+}
+pub fn main()->u8{
+    provide { ui.WindowHost } { ui.app.run("BloodFin Research",740.0,560.0,State{},draw,update) }
+}
+

@@ -1,0 +1,128 @@
+namespace bloodfin.allocation
+
+@derive(Copy)
+pub enum AllocationError{InvalidShape,InvalidBudget,InvalidCovariance,InvalidConfig,NonFinite}
+@derive(Copy)
+pub enum Status{Converged,IterationLimit}
+pub struct Contributions{
+    pub variance:f64,pub volatility:f64,pub marginal_volatility:Vec<f64>,pub variance_contributions:Vec<f64>,pub vol_contributions:Vec<f64>,pub fractions:Vec<f64>,
+}
+pub struct RiskBudgetReport{pub weights:Vec<f64>,pub contributions:Contributions,pub max_budget_error:f64,pub sweeps:u64,pub status:Status}
+@derive(Copy)
+pub struct RiskBudgetConfig{pub tolerance:f64,pub max_sweeps:u64}
+priv fn validate_cov(c:bloodfin.linalg.Matrix)->Result<bloodfin.linalg.Matrix,AllocationError>{
+    if c.rows()!=c.cols(){return .Err(.InvalidShape)}
+    let scale=0.0f64
+    for i in 0..c.rows(){
+        let .Ok(v)=c.get(i,i)else{return .Err(.InvalidShape)}
+        if v<=0.0{return .Err(.InvalidCovariance)}
+        scale=scale.max(v)
+    }
+    let .Ok(s)=c.scale(1.0/scale)else{return .Err(.NonFinite)}
+    if bloodfin.linalg.cholesky(s,1e-12) is .Err(_){return .Err(.InvalidCovariance)}
+    .Ok(s)
+}
+priv fn sum(xs:[f64])->Option<f64>{
+    let s=bloodfin.numerics.Sum.new()
+    for v in xs{if !s.add(v){return .None}}
+    match s.value(){.Ok(v)=>.Some(v),.Err(_)=>.None}
+}
+pub fn risk_contributions(c:bloodfin.linalg.Matrix,w:[f64])->Result<Contributions,AllocationError>{
+    if w.len()!=c.rows() || c.rows()!=c.cols(){return .Err(.InvalidShape)}
+    if validate_cov(c) is .Err(e){return .Err(e)}
+    let .Ok(cw)=bloodfin.linalg.matvec(c,w)else{return .Err(.NonFinite)}
+    let .Ok(variance)=bloodfin.linalg.dot(w,cw)else{return .Err(.NonFinite)}
+    if variance<=0.0 || !variance.is_finite(){return .Err(.NonFinite)}
+    let vol=variance.sqrt()
+    let marginal=Vec.new<f64>()
+    let vc=Vec.new<f64>()
+    let rc=Vec.new<f64>()
+    let fractions=Vec.new<f64>()
+    for i in 0..w.len(){
+        let m=cw[i]/vol
+        let v=w[i]*cw[i]
+        let r=v/vol
+        let fraction=v/variance
+        if !m.is_finite() || !v.is_finite() || !r.is_finite() || !fraction.is_finite(){return .Err(.NonFinite)}
+        marginal.push(m)
+        vc.push(v)
+        rc.push(r)
+        fractions.push(fraction)
+    }
+    .Ok(Contributions{variance,volatility:vol,marginal_volatility:marginal,variance_contributions:vc,vol_contributions:rc,fractions})
+}
+// Shrink off-diagonal terms toward zero and add a specified absolute ridge.
+// Refuse negative diagonal and asymmetric raw inputs instead of silently symmetrising.
+pub fn condition_covariance(c:bloodfin.linalg.Matrix,shrinkage:f64,ridge:f64)->Result<bloodfin.linalg.Matrix,AllocationError>{
+    if c.rows()!=c.cols(){return .Err(.InvalidShape)}
+    if !shrinkage.is_finite() || shrinkage<0.0 || shrinkage>1.0 || !ridge.is_finite() || ridge<0.0{return .Err(.InvalidConfig)}
+    let .Ok(out)=bloodfin.linalg.Matrix.zeros(c.rows(),c.cols())else{return .Err(.InvalidShape)}
+    for i in 0..c.rows(){
+        for j in 0..c.cols(){
+            let .Ok(v)=c.get(i,j)else{return .Err(.InvalidShape)}
+            let .Ok(u)=c.get(j,i)else{return .Err(.InvalidShape)}
+            if v!=u || (i==j && v<0.0){return .Err(.InvalidCovariance)}
+            let x=if i==j{v+ridge}else{(1.0-shrinkage)*v}
+            if out.set(i,j,x) is .Err(_){return .Err(.NonFinite)}
+        }
+    }
+    if validate_cov(out) is .Err(e){return .Err(e)}
+    .Ok(out)
+}
+// Coordinate minimisation of 1/2*x'C*x - sum_i budget_i*log(x_i).
+// The positive quadratic root uses a rationalisation for positive cross term.
+pub fn risk_budget(c:bloodfin.linalg.Matrix,budgets:[f64],cfg:RiskBudgetConfig)->Result<RiskBudgetReport,AllocationError>{
+    if c.rows()!=budgets.len() || c.rows()!=c.cols(){return .Err(.InvalidShape)}
+    if !cfg.tolerance.is_finite() || cfg.tolerance<=0.0 || cfg.max_sweeps==0 || cfg.max_sweeps>100000{return .Err(.InvalidConfig)}
+    let scaled=match validate_cov(c){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+    let max_budget=0.0f64
+    for b in budgets{
+        if !b.is_finite() || b<=0.0{return .Err(.InvalidBudget)}
+        max_budget=max_budget.max(b)
+    }
+    let b=Vec.new<f64>()
+    for v in budgets{b.push(v/max_budget)}
+    let .Some(total)=sum(b)else{return .Err(.InvalidBudget)}
+    let n=b.len()
+    let x=Vec.new<f64>()
+    for i in 0..n{
+        b[i]=b[i]/total
+        if b[i]<=0.0{return .Err(.InvalidBudget)}
+        let .Ok(d)=scaled.get(i,i)else{return .Err(.InvalidCovariance)}
+        x.push((b[i]/d).sqrt())
+    }
+    let w=Vec.filled<f64>(n,0.0)
+    let err=0.0f64
+    let sweeps:u64=0
+    let status=Status.IterationLimit
+    for iter in 0..cfg.max_sweeps{
+        for i in 0..n{
+            let cross=bloodfin.numerics.Sum.new()
+            for j in 0..n{
+                if j==i{continue}
+                let .Ok(v)=scaled.get(i,j)else{return .Err(.InvalidShape)}
+                if !cross.add(v*x[j]){return .Err(.NonFinite)}
+            }
+            let .Ok(a)=cross.value()else{return .Err(.NonFinite)}
+            let .Ok(d)=scaled.get(i,i)else{return .Err(.InvalidShape)}
+            let rad=(a*a+4.0*d*b[i]).sqrt()
+            let v=if a>=0.0{2.0*b[i]/(rad+a)}else{(rad-a)/(2.0*d)}
+            if !v.is_finite() || v<=0.0{return .Err(.NonFinite)}
+            x[i]=v
+        }
+        let .Some(mass)=sum(x)else{return .Err(.NonFinite)}
+        if mass<=0.0{return .Err(.NonFinite)}
+        for i in 0..n{w[i]=x[i]/mass}
+        let .Ok(cw)=bloodfin.linalg.matvec(scaled,w)else{return .Err(.NonFinite)}
+        let .Ok(var)=bloodfin.linalg.dot(w,cw)else{return .Err(.NonFinite)}
+        if var<=0.0{return .Err(.NonFinite)}
+        err=0.0
+        for i in 0..n{err=err.max((w[i]*cw[i]/var-b[i]).abs())}
+        sweeps=iter+1
+        if err<=cfg.tolerance{status=.Converged
+            break}
+    }
+    let final_rc=match risk_contributions(c,w){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+    .Ok(RiskBudgetReport{weights:w,contributions:final_rc,max_budget_error:err,sweeps,status})
+}
+

@@ -1,4 +1,4 @@
-# Discount curves and sequential bootstrap - v0.12.0 development draft
+# Discount curves and sequential bootstrap — v0.12.0 development draft
 
 Curve anchors explicitly at evaluation date D(0)=1. Input future pillars exclude anchor, sorted by calendar date and strictly increasing derived year fraction. Discount factors finite strict positive, allowing D>1 (negative implied rate). No monotonicity constraint beyond time grid; not a market no-arbitrage or multi-curve construction. Curve.pillar_count excludes anchor while pillar_dates/discount_factors include it. Private storage caches log discount factors. Knot query returns original exact stored discount; interpolation linear in log discount between adjacent time pillars (binary search). Default explicit Reject policy rejects dates past final calendar pillar even if day-count maps them onto same time; time-based API rejects beyond last time. LogLinear extrapolation extends last segment; dates/times before evaluation are always rejected. Underflow-to-zero/overflow of implied factor is a typed error.
 

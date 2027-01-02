@@ -1,0 +1,118 @@
+namespace bloodfin.audit
+test "European pricing grid preserves parity monotonicity bounds and inverse price"{
+    for spot in [70.0f64,100.0,130.0]{
+        for years in [0.25f64,1.0,3.0]{
+            for rate in [-0.02f64,0.01,0.07]{
+                let last_c=0.0f64
+                let last_p=0.0f64
+                for vol in [0.15f64,0.25,0.45,0.8]{
+                    let p=bloodfin.pricing.European{spot,strike:100.0,years,rate,dividend:0.03,volatility:vol}
+                    let .Some(c)=bloodfin.pricing.price(.Call,p)else{assert false
+                        return}
+                    let .Some(q)=bloodfin.pricing.price(.Put,p)else{assert false
+                        return}
+                    let a=spot*(-0.03*years).exp()
+                    let b=100.0*(-rate*years).exp()
+                    assert c>=0.0 && c<=a && q>=0.0 && q<=b
+                    assert (c-q-(a-b)).abs()<1e-10
+                    assert c>=last_c-1e-12 && q>=last_p-1e-12
+                    let .Some(iv)=bloodfin.pricing.implied_volatility(.Call,p,c,2.0,1e-9)else{assert false
+                        return}
+                    let .Some(repriced)=bloodfin.pricing.price(.Call,bloodfin.pricing.European{volatility:iv,..p})else{assert false
+                        return}
+                    assert (repriced-c).abs()<=1e-9
+                    last_c=c
+                    last_p=q
+                }
+            }
+        }
+    }
+}
+test "mixed order traffic preserves quantity identity and uncrossed book"{
+    let .Ok(book)=bloodfin.book.Book.new(256)else{assert false
+        return}
+    let submitted:u64=0
+    let executed:u64=0
+    let cancelled:u64=0
+    for id in 1..129{
+        let side:bloodfin.book.Side=if id%2==0{.Buy}else{.Sell}
+        let qty=1+(id*13)%17
+        let price=90+(id*7)%21
+        let tif:bloodfin.book.TimeInForce=if id%11==0{.FOK}else if id%5==0{.IOC}else{.GTC}
+        let .Ok(r)=book.submit(bloodfin.book.Request{id,side,kind:.Limit,tif,price,quantity:qty})else{assert false
+            return}
+        assert r.filled+r.resting+r.cancelled==qty
+        submitted+=qty
+        executed+=r.filled
+        cancelled+=r.cancelled
+        let fill_qty:u64=0
+        for f in r.fills{
+            assert f.taker==id && f.quantity>0
+            if side is .Buy{assert f.price<=price}else{assert f.price>=price}
+            fill_qty+=f.quantity
+        }
+        assert fill_qty==r.filled
+        if id%4==0{
+            let active=book.active()
+            if active.len()>0{
+                let .Ok(q)=book.cancel(active[0].id)else{assert false
+                    return}
+                cancelled+=q
+            }
+        }
+        let active=book.active()
+        let resting:u64=0
+        for a in active{resting+=a.remaining}
+        assert submitted==2*executed+cancelled+resting
+        if book.best(.Buy) is .Some(bid){if book.best(.Sell) is .Some(ask){assert bid.price<ask.price}}
+        let .Ok(bids)=book.levels(.Buy)else{assert false
+            return}
+        let .Ok(asks)=book.levels(.Sell)else{assert false
+            return}
+        let total:u64=0
+        for i in 0..bids.len(){total+=bids[i].quantity
+            if i>0{assert bids[i-1].price>bids[i].price}}
+        for i in 0..asks.len(){total+=asks[i].quantity
+            if i>0{assert asks[i-1].price<asks[i].price}}
+        assert total==resting
+    }
+}
+test "long backtest reconciles every fill cash inventory and participation with shadow account"{
+    let bars=Vec.new<bloodfin.marketdata.Bar>()
+    let targets=Vec.new<Option<u64>>()
+    for i in 0..200{
+        let o=50+(i*17)%31
+        let c=50+(i*11)%31
+        let v=(i*13)%47
+        bars.push(bloodfin.marketdata.Bar{time:i+1,instrument:1,open:o,close:c,high:if o>c{o}else{c},low:if o<c{o}else{c},volume:v})
+        targets.push(.Some((i*7)%19))
+    }
+    let config=bloodfin.backtest.Config{initial_cash:10000,fee:2,slippage_ticks:1,participation_bps:2500}
+    let .Ok(r)=bloodfin.backtest.run(bars,targets,config)else{assert false
+        return}
+    let cash=config.initial_cash
+    let inventory:u64=0
+    let fees:u64=0
+    let cursor:u64=0
+    for i in 0..bars.len(){
+        if cursor<r.fills.len() && r.fills[cursor].timestamp==bars[i].time{
+            let f=r.fills[cursor]
+            assert i>0 && f.signal_index==i-1
+            assert f.quantity<=bars[i].volume/4 && f.fee==2
+            if f.side is .Buy{
+                assert f.price==bars[i].open+1
+                cash-=f.quantity*f.price+f.fee
+                inventory+=f.quantity
+            }else{
+                assert f.price==bars[i].open-1 && inventory>=f.quantity
+                cash+=f.quantity*f.price-f.fee
+                inventory-=f.quantity
+            }
+            fees+=f.fee
+            cursor+=1
+        }
+        assert r.points[i].cash==cash && r.points[i].position==inventory
+        assert r.points[i].equity==cash+inventory*bars[i].close
+    }
+    assert cursor==r.fills.len() && cursor>50 && r.total_fees==fees && r.ending_cash==cash && r.ending_position==inventory
+}

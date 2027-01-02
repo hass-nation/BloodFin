@@ -1,0 +1,87 @@
+namespace bloodfin.charts
+@derive(Copy)
+pub enum ChartError{InvalidData,NonFinite,InvalidViewport,Limit}
+@derive(Copy)
+pub struct Sample{pub x:f64,pub y:f64}
+@derive(Copy)
+pub struct Pixel{pub x:f64,pub y:f64}
+@derive(Copy)
+pub struct Axis{pub low:f64,pub high:f64}
+@derive(Copy)
+pub struct Frame{pub width:f64,pub height:f64,pub padding:f64}
+@derive(Copy)
+pub struct Tick{pub value:f64,pub pixel:f64}
+pub struct Plot{pub points:Vec<Pixel>,pub x_axis:Axis,pub y_axis:Axis,pub x_ticks:Vec<Tick>,pub y_ticks:Vec<Tick>}
+priv fn bounds(low:f64,high:f64)->Axis{
+    if low<high{return Axis{low,high}}
+    let delta=low.abs().max(1.0)*0.05
+    let a=low-delta
+    let b=high+delta
+    Axis{low:if a.is_finite(){a}else{low},high:if b.is_finite(){b}else{high}}
+}
+priv fn normal(a:Axis,x:f64)->f64{
+    let d=a.high-a.low
+    if d.is_finite(){return (x-a.low)/d}
+    let scale=a.low.abs().max(a.high.abs())
+    (x/scale-a.low/scale)/(a.high/scale-a.low/scale)
+}
+priv fn ticks(a:Axis,start:f64,end:f64,count:u64)->Vec<Tick>{
+    let out=Vec.new<Tick>()
+    for i in 0..count{
+        let t=i.to_f64()/(count-1).to_f64()
+        out.push(Tick{value:(1.0-t)*a.low+t*a.high,pixel:(1.0-t)*start+t*end})
+    }
+    out
+}
+pub fn line(samples:[Sample],frame:Frame,tick_count:u64)->Result<Plot,ChartError>{
+    if samples.len()==0{return .Err(.InvalidData)}
+    if samples.len()>1000000{return .Err(.Limit)}
+    if !frame.width.is_finite() || !frame.height.is_finite() || !frame.padding.is_finite() || frame.padding<0.0 || frame.width<=2.0*frame.padding || frame.height<=2.0*frame.padding || frame.width>1000000.0 || frame.height>1000000.0 || tick_count<2 || tick_count>20{return .Err(.InvalidViewport)}
+    let low=samples[0].y
+    let high=low
+    for i in 0..samples.len(){
+        let s=samples[i]
+        if !s.x.is_finite() || !s.y.is_finite(){return .Err(.NonFinite)}
+        if i>0 && s.x<=samples[i-1].x{return .Err(.InvalidData)}
+        low=low.min(s.y)
+        high=high.max(s.y)
+    }
+    let x_axis=bounds(samples[0].x,samples[samples.len()-1].x)
+    let y_axis=bounds(low,high)
+    let p=frame.padding
+    let right=frame.width-p
+    let bottom=frame.height-p
+    let points=Vec.new<Pixel>()
+    for s in samples{points.push(Pixel{x:p+normal(x_axis,s.x)*(right-p),y:bottom-normal(y_axis,s.y)*(bottom-p)})}
+    .Ok(Plot{points,x_axis,y_axis,x_ticks:ticks(x_axis,p,right,tick_count),y_ticks:ticks(y_axis,bottom,p,tick_count)})
+}
+// Sample every bucket's chronological min and max, including endpoint.
+// Preserves spikes and order, unlike uniform subsampling. No interpolation.
+pub fn envelope(samples:[Sample],buckets:u64)->Result<Vec<Sample>,ChartError>{
+    if samples.len()==0 || buckets==0 || buckets>1000000 || samples.len()>1000000{return .Err(.Limit)}
+    for i in 0..samples.len(){
+        if !samples[i].x.is_finite() || !samples[i].y.is_finite(){return .Err(.NonFinite)}
+        if i>0 && samples[i].x<=samples[i-1].x{return .Err(.InvalidData)}
+    }
+    if buckets>=samples.len(){return .Ok(samples.to_vec())}
+    let out=Vec.new<Sample>()
+    out.push(samples[0])
+    for b in 0..buckets{
+        let start=1+b*(samples.len()-2)/buckets
+        let end=1+(b+1)*(samples.len()-2)/buckets
+        if start>=end{continue}
+        let low=start
+        let high=start
+        for i in start..end{
+            if samples[i].y<samples[low].y{low=i}
+            if samples[i].y>samples[high].y{high=i}
+        }
+        if low==high{out.push(samples[low])}
+        else if low<high{out.push(samples[low])
+            out.push(samples[high])}
+        else{out.push(samples[high])
+            out.push(samples[low])}
+    }
+    out.push(samples[samples.len()-1])
+    .Ok(out)
+}

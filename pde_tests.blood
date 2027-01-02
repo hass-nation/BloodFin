@@ -1,0 +1,56 @@
+namespace bloodfin.pde
+priv fn pde_contract()->bloodfin.pricing.European{bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:0.2}}
+priv fn pde_cfg()->Config{Config{spot_max:300.0,space_steps:150,time_steps:100,scheme:.CrankNicolson,exercise:.European,sor_omega:1.2,sor_tolerance:1e-8,sor_max_iterations:200}}
+test "European call and put PDE agree with analytic values"{
+    let p=pde_contract()
+    for side in [bloodfin.pricing.Side.Call,bloodfin.pricing.Side.Put]{
+        let .Ok(r)=price(side,p,pde_cfg())else{assert false
+            return}
+        let exact=bloodfin.pricing.price(side,p)??-1.0
+        assert (r.value-exact).abs()<0.03
+        assert r.min_grid_value>= -1e-8
+    }
+}
+test "grid refinement and implicit method comparison"{
+    let p=pde_contract()
+    let exact=bloodfin.pricing.price(.Call,p)??-1.0
+    let .Ok(a)=price(.Call,p,Config{space_steps:30,time_steps:20,..pde_cfg()})else{assert false
+        return}
+    let .Ok(b)=price(.Call,p,pde_cfg())else{assert false
+        return}
+    assert (b.value-exact).abs()<(a.value-exact).abs()
+    let .Ok(c)=price(.Call,p,Config{scheme:.Implicit,..pde_cfg()})else{assert false
+        return}
+    assert (c.value-exact).abs()<0.06
+}
+test "American put projected SOR exceeds European and matches tree"{
+    let p=pde_contract()
+    let .Ok(a)=price(.Put,p,Config{exercise:.American,..pde_cfg()})else{assert false
+        return}
+    let .Ok(e)=price(.Put,p,pde_cfg())else{assert false
+        return}
+    let .Ok(tree)=bloodfin.derivatives.tree_price(.Put,p,.American,256)else{assert false
+        return}
+    assert a.value>e.value
+    assert (a.value-tree.value).abs()<0.06
+    assert a.sor_iterations>0 && a.max_residual<=1e-8
+}
+test "American call no dividend approximately European"{
+    let p=bloodfin.pricing.European{dividend:0.0,..pde_contract()}
+    let .Ok(a)=price(.Call,p,Config{exercise:.American,..pde_cfg()})else{assert false
+        return}
+    let .Ok(e)=price(.Call,p,pde_cfg())else{assert false
+        return}
+    assert (a.value-e.value).abs()<1e-4
+}
+test "expiry returns exact payoff and invalid grid refuses"{
+    let p=bloodfin.pricing.European{years:0.0,spot:110.0,..pde_contract()}
+    let .Ok(r)=price(.Call,p,pde_cfg())else{assert false
+        return}
+    assert r.value==10.0
+    assert price(.Call,p,Config{spot_max:100.0,..pde_cfg()}) is .Err(.InvalidGrid)
+    assert price(.Call,p,Config{space_steps:2,..pde_cfg()}) is .Err(.InvalidGrid)
+}
+test "American SOR budget exhaustion refused"{
+    assert price(.Put,pde_contract(),Config{exercise:.American,sor_max_iterations:1,sor_tolerance:1e-14,..pde_cfg()}) is .Err(.NonConvergence)
+}

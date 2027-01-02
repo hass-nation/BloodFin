@@ -1,0 +1,94 @@
+namespace bloodfin.book
+priv fn limit(id:u64,s:Side,p:u64,q:u64)->Request{Request{id,side:s,kind:.Limit,tif:.GTC,price:p,quantity:q}}
+test "price time order and partial fills at maker prices"{
+    let .Ok(b)=Book.new(100)else{assert false
+        return}
+    let .Ok(_)=b.submit(limit(1,.Sell,105,5))else{assert false
+        return}
+    let .Ok(_)=b.submit(limit(2,.Sell,100,4))else{assert false
+        return}
+    let .Ok(_)=b.submit(limit(3,.Sell,100,6))else{assert false
+        return}
+    let .Ok(r)=b.submit(limit(4,.Buy,105,12))else{assert false
+        return}
+    assert r.filled==12 && r.resting==0 && r.fills.len()==3
+    assert r.fills[0].maker==2 && r.fills[0].price==100 && r.fills[0].quantity==4
+    assert r.fills[1].maker==3 && r.fills[1].quantity==6
+    assert r.fills[2].maker==1 && r.fills[2].price==105 && r.fills[2].quantity==2
+    let .Some(x)=b.order(1)else{assert false
+        return}
+    assert x.remaining==3
+}
+test "FOK insufficient is atomic and duplicate IDs refused"{
+    let .Ok(b)=Book.new(10)else{assert false
+        return}
+    let .Ok(_)=b.submit(limit(1,.Buy,100,3))else{assert false
+        return}
+    let q=Request{tif:.FOK,..limit(2,.Sell,100,4)}
+    let .Ok(r)=b.submit(q)else{assert false
+        return}
+    assert r.fills.len()==0 && r.cancelled==4
+    let .Some(v)=b.order(1)else{assert false
+        return}
+    assert v.remaining==3
+    assert b.submit(q) is .Err(.DuplicateId)
+}
+test "IOC and market sweep do not rest remainder"{
+    let .Ok(b)=Book.new(20)else{assert false
+        return}
+    let .Ok(_)=b.submit(limit(1,.Buy,100,3))else{assert false
+        return}
+    let .Ok(r)=b.submit(Request{id:2,side:.Sell,kind:.Market,tif:.IOC,price:0,quantity:5})else{assert false
+        return}
+    assert r.filled==3 && r.cancelled==2 && r.resting==0
+    assert b.best(.Sell) is .None && b.best(.Buy) is .None
+    assert b.submit(Request{id:3,side:.Sell,kind:.Market,tif:.GTC,price:0,quantity:1}) is .Err(.InvalidOrder)
+}
+test "quantity reduction preserves FIFO and cancel removes live order"{
+    let .Ok(b)=Book.new(10)else{assert false
+        return}
+    let .Ok(_)=b.submit(limit(1,.Buy,99,5))else{assert false
+        return}
+    let .Ok(_)=b.submit(limit(2,.Buy,99,5))else{assert false
+        return}
+    let .Ok(n)=b.reduce(1,2)else{assert false
+        return}
+    assert n==3
+    let .Ok(r)=b.submit(limit(3,.Sell,99,3))else{assert false
+        return}
+    assert r.fills[0].maker==1 && r.fills[1].maker==2 && r.fills[1].quantity==1
+    let .Ok(c)=b.cancel(2)else{assert false
+        return}
+    assert c==4 && b.order(2) is .None
+}
+test "levels sorted, aggregate exact and crossed limit rests leftover"{
+    let .Ok(b)=Book.new(20)else{assert false
+        return}
+    let .Ok(_)=b.submit(limit(1,.Sell,105,5))else{assert false
+        return}
+    let .Ok(_)=b.submit(limit(2,.Sell,110,4))else{assert false
+        return}
+    let .Ok(_)=b.submit(limit(3,.Sell,105,6))else{assert false
+        return}
+    let .Ok(l)=b.levels(.Sell)else{assert false
+        return}
+    assert l.len()==2 && l[0].price==105 && l[0].quantity==11 && l[0].orders==2
+    let .Ok(r)=b.submit(limit(4,.Buy,105,15))else{assert false
+        return}
+    assert r.filled==11 && r.resting==4
+    let .Some(bid)=b.best(.Buy)else{assert false
+        return}
+    let .Some(ask)=b.best(.Sell)else{assert false
+        return}
+    assert bid.price==105 && ask.price==110
+}
+test "capacity and invalid quantity checked before mutation"{
+    let .Ok(b)=Book.new(1)else{assert false
+        return}
+    assert b.submit(limit(1,.Buy,100,0)) is .Err(.InvalidOrder)
+    assert b.submit(limit(1,.Buy,100,5)) is .Ok(_)
+    assert b.submit(limit(2,.Sell,100,2)) is .Err(.Capacity)
+    let .Some(r)=b.order(1)else{assert false
+        return}
+    assert r.remaining==5
+}

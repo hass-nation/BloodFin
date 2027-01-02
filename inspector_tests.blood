@@ -1,0 +1,58 @@
+namespace bloodfin.inspector
+test "cursor playback clamps and automatically pauses at end"{
+    let .Ok(c)=Cursor.new(5)else{assert false
+        return}
+    let .Ok(c)=c.step(.SetStride(3))else{assert false
+        return}
+    let .Ok(c)=c.step(.Play)else{assert false
+        return}
+    let .Ok(c)=c.step(.Tick)else{assert false
+        return}
+    assert c.index==3 && c.playing
+    let .Ok(c)=c.step(.Tick)else{assert false
+        return}
+    assert c.index==4 && !c.playing
+    assert c.step(.Seek(5)) is .Err(.OutOfRange)
+    let .Ok(c)=c.step(.Previous)else{assert false
+        return}
+    assert c.index==3
+}
+priv fn bar(t:u64,p:u64)->bloodfin.marketdata.Bar{bloodfin.marketdata.Bar{time:t,instrument:1,open:p,close:p,high:p,low:p,volume:100}}
+test "backtest inspector reveals only prior points and fills"{
+    let .Ok(r)=bloodfin.backtest.run([bar(1,100),bar(2,120),bar(3,140)],[Option.Some(2u64),.Some(0),.None],bloodfin.backtest.Config{initial_cash:1000,fee:0,slippage_ticks:0,participation_bps:10000})else{assert false
+        return}
+    let .Ok(c)=Cursor.new(3)else{assert false
+        return}
+    let .Ok(a)=backtest_at(r,c)else{assert false
+        return}
+    let .Ok(c)=c.step(.Seek(1))else{assert false
+        return}
+    let .Ok(b)=backtest_at(r,c)else{assert false
+        return}
+    assert a.equity.len()==1 && a.fills.len()==0
+    assert b.equity.len()==2 && b.fills.len()==1 && b.point.position==2
+}
+priv fn order(id:u64,side:bloodfin.book.Side,p:u64,q:u64)->bloodfin.book.Request{bloodfin.book.Request{id,side,kind:.Limit,tif:.GTC,price:p,quantity:q}}
+test "book inspector respects duplicate timestamp event order"{
+    let e=[bloodfin.replay.Event{timestamp:1,action:.Submit(order(1,.Buy,100,2))},bloodfin.replay.Event{timestamp:1,action:.Submit(order(2,.Sell,102,2))},bloodfin.replay.Event{timestamp:1,action:.Submit(order(3,.Buy,102,1))}]
+    let .Ok(r)=bloodfin.replay.run(e,10)else{assert false
+        return}
+    let .Ok(c)=Cursor.new(3)else{assert false
+        return}
+    let .Ok(c)=c.step(.Seek(1))else{assert false
+        return}
+    let .Ok(v)=book_at(r,c)else{assert false
+        return}
+    assert v.fills.len()==0 && v.spread.len()==1 && v.spread[0].x==1.0 && v.spread[0].y==2.0
+    assert seek_book(r,1) is .Ok(0) && seek_book(r,2) is .Err(.OutOfRange)
+    let .Ok(c)=c.step(.Next)else{assert false
+        return}
+    let .Ok(v)=book_at(r,c)else{assert false
+        return}
+    assert v.fills.len()==1 && v.spread.len()==2
+}
+test "invalid cursor length and stride rejected"{
+    assert Cursor.new(0) is .Err(.Empty)
+    assert Cursor{index:4,length:2,playing:false,stride:1}.step(.Next) is .Err(.InvalidInput)
+    assert Cursor{index:0,length:2,playing:false,stride:1}.step(.SetStride(0)) is .Err(.InvalidInput)
+}

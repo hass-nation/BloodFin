@@ -51,5 +51,3 @@ No milestone is complete until package check, native and VM tests, documented in
 Local recoverability: archive checkpoint source and changelog outside project working directory. Source only, exclude toolchain/cache, never commit intermediate snapshots. Final remote commit/CI/tag only when the whole batch is ready.
 
 Batch I implementation status: all 20 version scopes implemented and VM-regression verified in the local candidate, final 240/240; the checklist remains unchecked because native and benchmark gates have not been met. See DEVELOPMENT_STATUS.md. Batch II implementation may continue in a separate recoverable workspace while the first publication gate is blocked.
-
-User authorized publishing the Batch I candidate commit now, before the native release gate. No release tag until native test and benchmark results are available. Batch II remains separate.

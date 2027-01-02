@@ -1,0 +1,158 @@
+namespace bloodfin.pde
+
+@derive(Copy)
+pub enum Scheme{Implicit,CrankNicolson}
+@derive(Copy)
+pub enum Exercise{European,American}
+@derive(Copy)
+pub enum PDEError{InvalidInput,InvalidGrid,UnstableGrid,Singular,NonFinite,NonConvergence}
+@derive(Copy)
+pub struct Config{pub spot_max:f64,pub space_steps:u64,pub time_steps:u64,pub scheme:Scheme,pub exercise:Exercise,pub sor_omega:f64,pub sor_tolerance:f64,pub sor_max_iterations:u64}
+@derive(Copy)
+pub struct Report{pub value:f64,pub min_grid_value:f64,pub max_grid_value:f64,pub space_steps:u64,pub time_steps:u64,pub sor_iterations:u64,pub max_residual:f64}
+priv fn payoff(side:bloodfin.pricing.Side,s:f64,k:f64)->f64{
+    match side{.Call=>(s-k).max(0.0),.Put=>(k-s).max(0.0)}
+}
+priv fn edge(side:bloodfin.pricing.Side,p:bloodfin.pricing.European,exercise:Exercise,s:f64,t:f64)->Option<f64>{
+    let v=match side{
+        .Call=>(s*(-p.dividend*t).exp()-p.strike*(-p.rate*t).exp()).max(0.0),
+        .Put=>if s==0.0{p.strike*(-p.rate*t).exp()}else{0.0},
+    }
+    let x=if exercise is .American{v.max(payoff(side,s,p.strike))}else{v}
+    if !x.is_finite(){return .None}
+    .Some(x)
+}
+// Monotone one-sided drift stencil if centred drift would violate positivity
+// of the semidiscrete off-diagonal generator.
+priv fn coefficients(p:bloodfin.pricing.European,i:u64)->(f64,f64,f64){
+    let k=i.to_f64()
+    let diffusion=0.5*p.volatility*p.volatility*k*k
+    let drift=(p.rate-p.dividend)*k
+    let a=diffusion-0.5*drift
+    let c=diffusion+0.5*drift
+    if a<0.0{a=diffusion
+        c=diffusion+drift}
+    if c<0.0{c=diffusion
+        a=diffusion-drift}
+    (a,-a-c-p.rate,c)
+}
+// Fully implicit or trapezoidal theta time step. European solve is Thomas;
+// American solve is projected SOR with complementarity residual gate.
+priv fn layer(side:bloodfin.pricing.Side,p:bloodfin.pricing.European,cfg:Config,old:[f64],dt:f64,t:f64,theta:f64)->Result<(Vec<f64>,u64,f64),PDEError>{
+    let n=cfg.space_steps
+    let ds=cfg.spot_max/n.to_f64()
+    let .Some(lo)=edge(side,p,cfg.exercise,0.0,t)else{return .Err(.NonFinite)}
+    let .Some(hi)=edge(side,p,cfg.exercise,cfg.spot_max,t)else{return .Err(.NonFinite)}
+    let lower=Vec.filled<f64>(n-1,0.0)
+    let diag=Vec.filled<f64>(n-1,0.0)
+    let upper=Vec.filled<f64>(n-1,0.0)
+    let rhs=Vec.filled<f64>(n-1,0.0)
+    for i in 1..n{
+        let j=i-1
+        let (a,b,c)=coefficients(p,i)
+        lower[j]=-theta*dt*a
+        diag[j]=1.0-theta*dt*b
+        upper[j]=-theta*dt*c
+        if !diag[j].is_finite() || !upper[j].is_finite() || !lower[j].is_finite(){return .Err(.NonFinite)}
+        if diag[j]<=0.0 || diag[j]<=lower[j].abs()+upper[j].abs(){return .Err(.UnstableGrid)}
+        rhs[j]=old[i]+(1.0-theta)*dt*(a*old[i-1]+b*old[i]+c*old[i+1])
+        if i==1{rhs[j]=rhs[j]-lower[j]*lo
+            lower[j]=0.0}
+        if i==n-1{rhs[j]=rhs[j]-upper[j]*hi
+            upper[j]=0.0}
+        if !rhs[j].is_finite(){return .Err(.NonFinite)}
+    }
+    let v=Vec.filled<f64>(n+1,0.0)
+    v[0]=lo
+    v[n]=hi
+    let iterations:u64=0
+    let residual=0.0f64
+    if cfg.exercise is .European{
+        for j in 1..n-1{
+            let ratio=lower[j]/diag[j-1]
+            diag[j]=diag[j]-ratio*upper[j-1]
+            rhs[j]=rhs[j]-ratio*rhs[j-1]
+            if !diag[j].is_finite() || diag[j]<=0.0 || !rhs[j].is_finite(){return .Err(.Singular)}
+        }
+        let j=n-2
+        v[j+1]=rhs[j]/diag[j]
+        while j>0{j-=1
+            v[j+1]=(rhs[j]-upper[j]*v[j+2])/diag[j]}
+    }else{
+        for i in 1..n{v[i]=old[i].max(payoff(side,i.to_f64()*ds,p.strike))}
+        let done=false
+        for it in 0..cfg.sor_max_iterations{
+            for j in 0..n-1{
+                let raw=(rhs[j]-lower[j]*v[j]-upper[j]*v[j+2])/diag[j]
+                let k=payoff(side,(j+1).to_f64()*ds,p.strike)
+                let x=(v[j+1]+cfg.sor_omega*(raw-v[j+1])).max(k)
+                if !x.is_finite(){return .Err(.NonFinite)}
+                v[j+1]=x
+            }
+            residual=0.0
+            for j in 0..n-1{
+                let gap=v[j+1]-payoff(side,(j+1).to_f64()*ds,p.strike)
+                let eq=diag[j]*v[j+1]+lower[j]*v[j]+upper[j]*v[j+2]-rhs[j]
+                if !eq.is_finite(){return .Err(.NonFinite)}
+                residual=residual.max(gap.min(eq).abs())
+            }
+            iterations=it+1
+            if residual<=cfg.sor_tolerance{done=true
+                break}
+        }
+        if !done{return .Err(.NonConvergence)}
+    }
+    for x in v{if !x.is_finite(){return .Err(.NonFinite)}}
+    .Ok((v,iterations,residual))
+}
+pub fn price(side:bloodfin.pricing.Side,p:bloodfin.pricing.European,cfg:Config)->Result<Report,PDEError>{
+    if !p.spot.is_finite() || p.spot<=0.0 || !p.strike.is_finite() || p.strike<=0.0 || !p.years.is_finite() || p.years<0.0 ||
+        !p.rate.is_finite() || !p.dividend.is_finite() || !p.volatility.is_finite() || p.volatility<0.0{return .Err(.InvalidInput)}
+    if !cfg.spot_max.is_finite() || cfg.spot_max<=p.spot || cfg.spot_max<=p.strike || cfg.space_steps<3 || cfg.space_steps>20000 ||
+        cfg.time_steps==0 || cfg.time_steps>20000 || cfg.space_steps*cfg.time_steps>10000000{return .Err(.InvalidGrid)}
+    if cfg.exercise is .American && (!cfg.sor_omega.is_finite() || cfg.sor_omega<=0.0 || cfg.sor_omega>=2.0 || !cfg.sor_tolerance.is_finite() || cfg.sor_tolerance<=0.0 ||
+        cfg.sor_max_iterations==0 || cfg.sor_max_iterations>100000){return .Err(.InvalidGrid)}
+    let n=cfg.space_steps
+    let ds=cfg.spot_max/n.to_f64()
+    if ds<=0.0{return .Err(.InvalidGrid)}
+    let grid=Vec.new<f64>()
+    for i in 0..=n{grid.push(payoff(side,i.to_f64()*ds,p.strike))}
+    if p.years==0.0{return .Ok(Report{value:payoff(side,p.spot,p.strike),min_grid_value:0.0,max_grid_value:payoff(side,0.0,p.strike).max(payoff(side,cfg.spot_max,p.strike)),space_steps:n,time_steps:cfg.time_steps,sor_iterations:0,max_residual:0.0})}
+    let dt=p.years/cfg.time_steps.to_f64()
+    if dt<=0.0{return .Err(.InvalidGrid)}
+    let iterations:u64=0
+    let residual=0.0f64
+    for i in 0..cfg.time_steps{
+        let t=(i+1).to_f64()*dt
+        if cfg.scheme is .CrankNicolson && i==0{
+            // Rannacher start: two implicit half steps to damp initial kink.
+            let (g,a,b)=match layer(side,p,cfg,grid,dt*0.5,dt*0.5,1.0){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+            let (h,c,d)=match layer(side,p,cfg,g,dt*0.5,dt,1.0){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+            grid=h
+            iterations=iterations+a+c
+            residual=residual.max(b).max(d)
+        }else{
+            let theta=if cfg.scheme is .Implicit{1.0}else{0.5}
+            let (g,a,b)=match layer(side,p,cfg,grid,dt,t,theta){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+            grid=g
+            iterations+=a
+            residual=residual.max(b)
+        }
+    }
+    let low=grid[0]
+    let high=grid[0]
+    for v in grid{low=low.min(v)
+        high=high.max(v)}
+    let k=p.spot/ds
+    // locate bracketing node by binary search (avoid float-to-int conversions).
+    let l:u64=0
+    let r=n
+    while r-l>1{
+        let mid=l+(r-l)/2
+        if mid.to_f64()<=k{l=mid}else{r=mid}
+    }
+    let f=(k-l.to_f64()).max(0.0).min(1.0)
+    let value=grid[l]*(1.0-f)+grid[r]*f
+    if !value.is_finite(){return .Err(.NonFinite)}
+    .Ok(Report{value,min_grid_value:low,max_grid_value:high,space_steps:n,time_steps:cfg.time_steps,sor_iterations:iterations,max_residual:residual})
+}

@@ -1,4 +1,4 @@
-# Financial time series - v0.8.0 development draft
+# Financial time series — v0.8.0 development draft
 
 RollingWindow owns a ring buffer, current count, mean, unnormalised second central moment, circular overwrite position, number of observations seen and updates since rebase. Capacity must be 1..1,000,000. Pushing a finite observation during warm-up gives partial-window statistics; rolling_moments emits only complete windows, with zero-based index of the final input observation. Sample variance undefined for one observation. Invalid input, counter overflow or unrepresentable intermediate leaves window unchanged.
 

@@ -1,4 +1,4 @@
-# Probability distributions - v0.4.0 development draft
+# Probability distributions — v0.4.0 development draft
 
 Core continuous distributions: Normal(mean, sd), Exponential(rate), LogNormal(log_mean, log_sd), Uniform(lo, hi). Discrete Bernoulli(success). All result-bearing APIs reject invalid parameters and nonfinite observations. Densities are per unit of observation and may underflow to zero; no nonfinite density may be returned. CDF is P(X <= x); survival is P(X > x), evaluated directly whenever cancellation would otherwise erase a small tail.
 

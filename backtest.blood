@@ -1,0 +1,96 @@
+namespace bloodfin.backtest
+@derive(Copy)
+pub enum BacktestError{InvalidData,InvalidConfig,InvalidSignals,Overflow,InsufficientProceeds}
+@derive(Copy)
+pub enum Side{Buy,Sell}
+@derive(Copy)
+pub struct Config{pub initial_cash:u64,pub fee:u64,pub slippage_ticks:u64,pub participation_bps:u64}
+@derive(Copy)
+pub struct Fill{pub timestamp:u64,pub signal_index:u64,pub side:Side,pub quantity:u64,pub price:u64,pub fee:u64}
+@derive(Copy)
+pub struct Point{pub time:u64,pub cash:u64,pub position:u64,pub equity:u64}
+pub struct Report{pub points:Vec<Point>,pub fills:Vec<Fill>,pub ending_cash:u64,pub ending_position:u64,pub total_fees:u64}
+priv fn add(a:u64,b:u64)->Option<u64>{if a>18446744073709551615u64-b{.None}else{.Some(a+b)}}
+priv fn multiply(a:u64,b:u64)->Option<u64>{
+    if b==0{return .Some(0)}
+    if a>18446744073709551615u64/b{.None}else{.Some(a*b)}
+}
+priv fn cap(volume:u64,bps:u64)->u64{(volume/10000)*bps+(volume%10000)*bps/10000}
+priv fn min(a:u64,b:u64)->u64{if a<b{a}else{b}}
+// Signals are generated at bar close; each target lives for next bar only.
+// Integer cash in price-tick times quantity units; no shorting/leverage.
+pub fn run(bars:[bloodfin.marketdata.Bar],targets:[Option<u64>],cfg:Config)->Result<Report,BacktestError>{
+    if bloodfin.marketdata.validate_bars(bars) is .Err(_) || bars.len()==0{return .Err(.InvalidData)}
+    if targets.len()!=bars.len(){return .Err(.InvalidSignals)}
+    if cfg.initial_cash==0 || cfg.participation_bps>10000{return .Err(.InvalidConfig)}
+    let cash=cfg.initial_cash
+    let position:u64=0
+    let fees:u64=0
+    let points=Vec.new<Point>()
+    let fills=Vec.new<Fill>()
+    for i in 0..bars.len(){
+        let bar=bars[i]
+        if i>0{
+            if targets[i-1] is .Some(target){
+                let available=cap(bar.volume,cfg.participation_bps)
+                if target>position && available>0 && cash>cfg.fee{
+                    let .Some(price)=add(bar.open,cfg.slippage_ticks)else{return .Err(.Overflow)}
+                    let size=min(min(target-position,available),(cash-cfg.fee)/price)
+                    if size>0{
+                        let .Some(notional)=multiply(price,size)else{return .Err(.Overflow)}
+                        let .Some(spent)=add(notional,cfg.fee)else{return .Err(.Overflow)}
+                        cash-=spent
+                        position+=size
+                        let .Some(f)=add(fees,cfg.fee)else{return .Err(.Overflow)}
+                        fees=f
+                        fills.push(Fill{timestamp:bar.time,signal_index:i-1,side:.Buy,quantity:size,price,fee:cfg.fee})
+                    }
+                }else if target<position && available>0{
+                    if bar.open<=cfg.slippage_ticks{return .Err(.InvalidConfig)}
+                    let price=bar.open-cfg.slippage_ticks
+                    let size=min(position-target,available)
+                    let .Some(notional)=multiply(price,size)else{return .Err(.Overflow)}
+                    if notional<cfg.fee{
+                        let due=cfg.fee-notional
+                        if cash<due{return .Err(.InsufficientProceeds)}
+                        cash-=due
+                    }else{
+                        let .Some(next)=add(cash,notional-cfg.fee)else{return .Err(.Overflow)}
+                        cash=next
+                    }
+                    position-=size
+                    let .Some(f)=add(fees,cfg.fee)else{return .Err(.Overflow)}
+                    fees=f
+                    fills.push(Fill{timestamp:bar.time,signal_index:i-1,side:.Sell,quantity:size,price,fee:cfg.fee})
+                }
+            }
+        }
+        let .Some(mark)=multiply(position,bar.close)else{return .Err(.Overflow)}
+        let .Some(eq)=add(cash,mark)else{return .Err(.Overflow)}
+        points.push(Point{time:bar.time,cash,position,equity:eq})
+    }
+    .Ok(Report{points,fills,ending_cash:cash,ending_position:position,total_fees:fees})
+}
+// Causal close-only SMA crossover. None until slow window filled.
+// Integer sums are exact; multiplication for cross comparison checked.
+pub fn sma_targets(bars:[bloodfin.marketdata.Bar],fast:u64,slow:u64,quantity:u64)->Result<Vec<Option<u64>>,BacktestError>{
+    if bloodfin.marketdata.validate_bars(bars) is .Err(_){return .Err(.InvalidData)}
+    if fast==0 || fast>=slow || slow>100000 || quantity==0{return .Err(.InvalidConfig)}
+    let out=Vec.new<Option<u64>>()
+    let f:u64=0
+    let s:u64=0
+    for i in 0..bars.len(){
+        if i>=fast{f-=bars[i-fast].close}
+        if i>=slow{s-=bars[i-slow].close}
+        let .Some(ff)=add(f,bars[i].close)else{return .Err(.Overflow)}
+        let .Some(ss)=add(s,bars[i].close)else{return .Err(.Overflow)}
+        f=ff
+        s=ss
+        if i+1<slow{out.push(.None)}else{
+            let .Some(a)=multiply(f,slow)else{return .Err(.Overflow)}
+            let .Some(b)=multiply(s,fast)else{return .Err(.Overflow)}
+            out.push(.Some(if a>b{quantity}else{0}))
+        }
+    }
+    .Ok(out)
+}

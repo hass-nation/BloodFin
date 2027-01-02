@@ -1,0 +1,89 @@
+namespace bloodfin.inspector
+@derive(Copy)
+pub enum InspectError{Empty,OutOfRange,InvalidInput,Overflow}
+@derive(Copy)
+pub enum Command{Next,Previous,First,Last,Seek(u64),Play,Pause,SetStride(u64),Tick}
+@derive(Copy)
+pub struct Cursor{pub index:u64,pub length:u64,pub playing:bool,pub stride:u64}
+pub fn Cursor.new(length:u64)->Result<Cursor,InspectError>{
+    if length==0{return .Err(.Empty)}
+    .Ok(Cursor{index:0,length,playing:false,stride:1})
+}
+pub fn Cursor.step(c:Cursor,action:Command)->Result<Cursor,InspectError>{
+    if c.length==0 || c.index>=c.length || c.stride==0 || c.stride>1000{return .Err(.InvalidInput)}
+    let next=c
+    match action{
+        .Next=>{if next.index+1<next.length{next.index+=1}},
+        .Previous=>{if next.index>0{next.index-=1}},
+        .First=>{next.index=0
+            next.playing=false},
+        .Last=>{next.index=next.length-1
+            next.playing=false},
+        .Seek(i)=>{if i>=next.length{return .Err(.OutOfRange)}
+            next.index=i},
+        .Play=>{next.playing=next.index+1<next.length},
+        .Pause=>{next.playing=false},
+        .SetStride(n)=>{if n==0 || n>1000{return .Err(.InvalidInput)}
+            next.stride=n},
+        .Tick=>{
+            if next.playing{
+                let available=next.length-1-next.index
+                next.index+=if available<next.stride{available}else{next.stride}
+            }
+        }
+    }
+    if next.index==next.length-1{next.playing=false}
+    .Ok(next)
+}
+pub struct BacktestView{pub point:bloodfin.backtest.Point,pub fills:Vec<bloodfin.backtest.Fill>,pub equity:Vec<bloodfin.charts.Sample>,pub drawdown:Vec<bloodfin.charts.Sample>}
+pub fn backtest_at(r:bloodfin.backtest.Report,c:Cursor)->Result<BacktestView,InspectError>{
+    if r.points.len()==0{return .Err(.Empty)}
+    if c.length!=r.points.len() || c.index>=c.length{return .Err(.OutOfRange)}
+    let point=r.points[c.index]
+    let fills=Vec.new<bloodfin.backtest.Fill>()
+    let equity=Vec.new<bloodfin.charts.Sample>()
+    let dd=Vec.new<bloodfin.charts.Sample>()
+    let peak=r.points[0].equity.to_f64()
+    if peak<=0.0{return .Err(.InvalidInput)}
+    for i in 0..c.index+1{
+        let p=r.points[i]
+        if i>0 && p.time<=r.points[i-1].time{return .Err(.InvalidInput)}
+        let v=p.equity.to_f64()
+        peak=peak.max(v)
+        equity.push(bloodfin.charts.Sample{x:i.to_f64(),y:v})
+        dd.push(bloodfin.charts.Sample{x:i.to_f64(),y:v/peak-1.0})
+    }
+    for f in r.fills{if f.timestamp<=point.time{fills.push(f)}}
+    .Ok(BacktestView{point,fills,equity,drawdown:dd})
+}
+pub struct BookView{pub snapshot:bloodfin.replay.Snapshot,pub fills:Vec<bloodfin.replay.TimedFill>,pub spread:Vec<bloodfin.charts.Sample>,pub imbalance:Vec<bloodfin.charts.Sample>,pub microprice:Vec<bloodfin.charts.Sample>}
+pub fn book_at(r:bloodfin.replay.Report,c:Cursor)->Result<BookView,InspectError>{
+    if r.snapshots.len()==0{return .Err(.Empty)}
+    if c.length!=r.snapshots.len() || c.index>=c.length{return .Err(.OutOfRange)}
+    let snapshot=r.snapshots[c.index]
+    let fills=Vec.new<bloodfin.replay.TimedFill>()
+    let spread=Vec.new<bloodfin.charts.Sample>()
+    let imbalance=Vec.new<bloodfin.charts.Sample>()
+    let microprice=Vec.new<bloodfin.charts.Sample>()
+    for i in 0..c.index+1{
+        let s=r.snapshots[i]
+        if s.ordinal!=i{return .Err(.InvalidInput)}
+        if s.spread is .Some(v){spread.push(bloodfin.charts.Sample{x:i.to_f64(),y:v.to_f64()})}
+        if s.imbalance is .Some(v){imbalance.push(bloodfin.charts.Sample{x:i.to_f64(),y:v})}
+        if s.microprice is .Some(v){microprice.push(bloodfin.charts.Sample{x:i.to_f64(),y:v})}
+    }
+    for f in r.fills{if f.ordinal<=c.index{fills.push(f)}}
+    .Ok(BookView{snapshot,fills,spread,imbalance,microprice})
+}
+// First event at or after a timestamp; input timestamps must be sorted.
+// Duplicate timestamps return earliest event deterministically.
+pub fn seek_book(r:bloodfin.replay.Report,time:u64)->Result<u64,InspectError>{
+    let low:u64=0
+    let high=r.snapshots.len()
+    while low<high{
+        let mid=low+(high-low)/2
+        if r.snapshots[mid].timestamp<time{low=mid+1}else{high=mid}
+    }
+    if low>=r.snapshots.len(){return .Err(.OutOfRange)}
+    .Ok(low)
+}

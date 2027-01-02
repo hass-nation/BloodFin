@@ -1,0 +1,130 @@
+namespace bloodfin.economics
+@derive(Copy)
+pub enum BellmanError{InvalidShape,InvalidProbability,InvalidParameter,NoAction,NonFinite,Limit,LinearFailure}
+pub struct MDP{priv states:u64,priv actions:u64,priv rewards:Vec<f64>,priv trans:Vec<f64>,priv avail:Vec<bool>,priv discount:f64}
+pub struct Report{pub values:Vec<f64>,pub policy:Vec<u64>,pub residual:f64,pub value_error_bound:f64,pub iterations:u64,pub converged:bool}
+pub struct HorizonReport{pub values:Vec<f64>,pub policies:Vec<u64>,pub states:u64,pub horizon:u64}
+pub fn MDP.new(n:u64,a:u64,rewards:[f64],p:[f64],allowed:[bool],discount:f64)->Result<MDP,BellmanError>{
+    if n==0 || n>256 || a==0 || a>256 || n*n*a>4000000 || rewards.len()!=n*a || p.len()!=n*n*a || allowed.len()!=n*a{return .Err(.InvalidShape)}
+    if !discount.is_finite() || discount<0.0 || discount>=1.0{return .Err(.InvalidParameter)}
+    let data=Vec.new<f64>()
+    for i in 0..n{
+        let count:u64=0
+        for j in 0..a{
+            let row=i*a+j
+            if !rewards[row].is_finite(){return .Err(.NonFinite)}
+            if allowed[row]{count+=1}
+            let total=bloodfin.numerics.Sum.new()
+            for k in 0..n{
+                let x=p[row*n+k]
+                if !x.is_finite() || x<0.0 || x>1.0 || !total.add(x){return .Err(.InvalidProbability)}
+            }
+            let .Ok(s)=total.value()else{return .Err(.NonFinite)}
+            if (s-1.0).abs()>1e-10{return .Err(.InvalidProbability)}
+            for k in 0..n{data.push(p[row*n+k]/s)}
+        }
+        if count==0{return .Err(.NoAction)}
+    }
+    .Ok(MDP{states:n,actions:a,rewards:rewards.to_vec(),trans:data,avail:allowed.to_vec(),discount})
+}
+priv fn action_value(m:MDP,s:u64,a:u64,v:[f64])->Option<f64>{
+    let row=s*m.actions+a
+    let total=bloodfin.numerics.Sum.new()
+    for k in 0..m.states{if !total.add(m.trans[row*m.states+k]*v[k]){return .None}}
+    let .Ok(x)=total.value()else{return .None}
+    let val=m.rewards[row]+m.discount*x
+    if !val.is_finite(){return .None}
+    .Some(val)
+}
+pub fn MDP.bellman(m:MDP,v:[f64])->Result<(Vec<f64>,Vec<u64>),BellmanError>{
+    if v.len()!=m.states{return .Err(.InvalidShape)}
+    for x in v{if !x.is_finite(){return .Err(.NonFinite)}}
+    let out=Vec.new<f64>()
+    let actions=Vec.new<u64>()
+    for i in 0..m.states{
+        let found=false
+        let best=0.0f64
+        let chosen:u64=0
+        for j in 0..m.actions{
+            if !m.avail[i*m.actions+j]{continue}
+            let .Some(x)=action_value(m,i,j,v)else{return .Err(.NonFinite)}
+            if !found || x>best{found=true
+                best=x
+                chosen=j}
+        }
+        if !found{return .Err(.NoAction)}
+        out.push(best)
+        actions.push(chosen)
+    }
+    .Ok((out,actions))
+}
+priv fn defect(a:[f64],b:[f64])->f64{
+    let x=0.0f64
+    for i in 0..a.len(){x=x.max((a[i]-b[i]).abs())}
+    x
+}
+pub fn MDP.value_iteration(m:MDP,initial:[f64],tolerance:f64,max_iter:u64)->Result<Report,BellmanError>{
+    if initial.len()!=m.states{return .Err(.InvalidShape)}
+    if !tolerance.is_finite() || tolerance<=0.0 || max_iter==0 || max_iter>100000 || max_iter*m.states*m.states*m.actions>100000000{return .Err(.Limit)}
+    let v=initial.to_vec()
+    for i in 0..max_iter{
+        let .Ok((next,policy))=m.bellman(v)else{return .Err(.NonFinite)}
+        let residual=defect(next,v)
+        let bound=residual/(1.0-m.discount)
+        if !bound.is_finite(){return .Err(.NonFinite)}
+        if bound<=tolerance{return .Ok(Report{values:v,policy,residual,value_error_bound:bound,iterations:i,converged:true})}
+        v=next
+    }
+    let .Ok((next,policy))=m.bellman(v)else{return .Err(.NonFinite)}
+    let residual=defect(v,next)
+    let bound=residual/(1.0-m.discount)
+    if !bound.is_finite(){return .Err(.NonFinite)}
+    .Ok(Report{values:v,policy,residual,value_error_bound:bound,iterations:max_iter,converged:bound<=tolerance})
+}
+pub fn MDP.evaluate_policy(m:MDP,policy:[u64],tol:f64)->Result<Vec<f64>,BellmanError>{
+    if policy.len()!=m.states || !tol.is_finite() || tol<=0.0{return .Err(.InvalidParameter)}
+    let n=m.states
+    let .Ok(mat)=bloodfin.linalg.Matrix.zeros(n,n)else{return .Err(.Limit)}
+    let rhs=Vec.new<f64>()
+    for i in 0..n{
+        let a=policy[i]
+        if a>=m.actions || !m.avail[i*m.actions+a]{return .Err(.NoAction)}
+        let row=i*m.actions+a
+        rhs.push(m.rewards[row])
+        for j in 0..n{
+            let id=if i==j{1.0}else{0.0}
+            if mat.set(i,j,id-m.discount*m.trans[row*n+j]) is .Err(_){return .Err(.NonFinite)}
+        }
+    }
+    let .Ok(f)=bloodfin.linalg.lu_factor(mat,tol)else{return .Err(.LinearFailure)}
+    let .Ok(v)=f.solve(rhs)else{return .Err(.LinearFailure)}
+    .Ok(v)
+}
+pub fn MDP.policy_iteration(m:MDP,initial:[u64],tol:f64,max_iter:u64)->Result<Report,BellmanError>{
+    if initial.len()!=m.states || !tol.is_finite() || tol<=0.0 || max_iter==0 || max_iter>10000 || max_iter*m.states*m.states*m.states>100000000{return .Err(.Limit)}
+    let policy=initial.to_vec()
+    for it in 0..max_iter{
+        let .Ok(v)=m.evaluate_policy(policy,1e-14)else{return .Err(.LinearFailure)}
+        let .Ok((next,greedy))=m.bellman(v)else{return .Err(.NonFinite)}
+        let res=defect(v,next)
+        let bound=res/(1.0-m.discount)
+        if !bound.is_finite(){return .Err(.NonFinite)}
+        if bound<=tol || it+1==max_iter{return .Ok(Report{values:v,policy:greedy,residual:res,value_error_bound:bound,iterations:it+1,converged:bound<=tol})}
+        policy=greedy
+    }
+    .Err(.Limit)
+}
+// policies stage-major t=0..horizon-1; terminal values supplied by caller.
+pub fn MDP.finite_horizon(m:MDP,terminal:[f64],horizon:u64)->Result<HorizonReport,BellmanError>{
+    if terminal.len()!=m.states || horizon==0 || horizon>100000 || horizon*m.states*m.states*m.actions>100000000{return .Err(.Limit)}
+    let policies=Vec.filled<u64>(m.states*horizon,0)
+    let v=terminal.to_vec()
+    let h=horizon
+    while h>0{
+        h-=1
+        let .Ok((next,a))=m.bellman(v)else{return .Err(.NonFinite)}
+        for i in 0..m.states{policies[h*m.states+i]=a[i]}
+        v=next
+    }
+    .Ok(HorizonReport{values:v,policies,states:m.states,horizon})
+}

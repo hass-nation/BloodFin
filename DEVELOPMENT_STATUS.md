@@ -1,4 +1,4 @@
-# Batch 1 local checkpoint - development in progress
+# Batch 1 local checkpoint — development in progress
 
 Baseline: published v0.2.0, GitHub 947aec6710f1b545702e001a0f9ff0a189dbaf88.
 Working tree copied via GitHub connector. No Git commit or release created.
@@ -7,7 +7,7 @@ v0.3.0 draft: original streaming moments, merge, covariance, weighted mean and t
 
 Acceptance: PARTIAL. Official Windows Blood 0.0.28 archive downloaded and SHA-256 verified (096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b), binary version #905363dd, store #b6a0044a. blood check passed after correcting explicit mut slice call syntax and Option annotation. blood test --engine vm --timeout 30 (BLOOD_JOBS=2, BLOOD_NO_VERDICT_CACHE=1) passed 43/43, zero failed, skipped or refused. Default Windows test engine picked native: 43 refused, zero executed; missing Windows SDK/MSVC libraries kernel32.lib, synchronization.lib, bcrypt.lib, ws2_32.lib, legacy_stdio_definitions.lib, msvcrt.lib, ucrt.lib, vcruntime.lib. Native benchmarks blocked by same linker environment. Package version remains 0.2.0. Native validation and benchmarks remain mandatory before release. Independent development may proceed while resolving Windows SDK/alternate native runner.
 
-Commit policy: one commit once milestones v0.3.0-v0.22.0 are all validated; second after twenty additional milestones culminating in v1.0.0.
+Commit policy: one commit once milestones v0.3.0–v0.22.0 are all validated; second after twenty additional milestones culminating in v1.0.0.
 
 v0.4.0 draft: Normal, Exponential, LogNormal, Uniform and Bernoulli distributions with stable tails, checked inverses and densities; 15 new test definitions and three new benchmark workloads, design in docs/probability.md. Dedicated probability suite passed 15/15 on pinned Windows Blood 0.0.28. Following final error propagation and benchmark edits, blood check passed and complete VM suite passed 58/58, zero failed, skipped or refused. Native gate still pending SDK. Original implementation from the mathematical definitions and public Blood math API. No Git commits.
 
@@ -15,7 +15,7 @@ v0.5.0 draft: checked dense row-major Matrix ownership, transpose/identity/eleme
 
 v0.6.0 draft: partial-pivot LU with signed log determinant, Cholesky SPD validation and solve, thin reorthogonalised modified Gram-Schmidt QR and least-squares solve; twelve dedicated tests passed. After adding three benchmarks, full blood check and VM suite passed 82/82 (zero failed/skipped/refused). Native SDK gate open. See docs/factorizations.md. No commits.
 
-v0.7.0 draft: OLS and normalized reliability-weighted WLS, QR solve, explicit intercept, prediction, residuals and leverage, RSS/TSS/RMSE/R�/adjusted R�, degrees of freedom, model-based coefficient standard errors. Ten dedicated tests passed. After two benchmarks, complete package check and VM regression suite 92/92 passed with zero failed, skipped or refused. Docs in docs/regression.md. Native gates pending SDK. No Git commits.
+v0.7.0 draft: OLS and normalized reliability-weighted WLS, QR solve, explicit intercept, prediction, residuals and leverage, RSS/TSS/RMSE/R²/adjusted R², degrees of freedom, model-based coefficient standard errors. Ten dedicated tests passed. After two benchmarks, complete package check and VM regression suite 92/92 passed with zero failed, skipped or refused. Docs in docs/regression.md. Native gates pending SDK. No Git commits.
 
 v0.8.0 draft: transactional ring-buffer rolling moments with periodic rebase and cancellation recovery, stable financial returns, annualized rolling volatility, EMA and regular timestamp-grid validation. Twelve dedicated VM tests passed and after adding two benchmarks the complete package check and VM suite passed 104/104, zero failed/skipped/refused. Docs in docs/timeseries.md. Native acceptance outstanding. No Git commits.
 
@@ -27,7 +27,7 @@ v0.11.0 draft: accrual-based fixed-rate bullet bonds, cashflow schedule, discoun
 
 v0.12.0 draft: positive discount factors with exact stored knots, log-linear curve interpolation/extrapolation, continuous zero and continuous/simple forward rates, signed cashflow PV, original sequential log-discount bootstrap with residual diagnostics and negative-rate support. Initial dedicated test failure was a unary minus/method-call ambiguity in the expected value, fixed via explicit parentheses; added calendar-boundary regression. After two benchmarks, complete check and 148/148 VM tests passed, zero failed/skipped/refused. Eleven dedicated tests. Docs/curves.md. Native gate remains open. No commits.
 
-Batch checkpoint: ten of 20 Batch I milestones (v0.3.0-v0.12.0) implemented and VM-verified, none marked final because native SDK/linking and benchmark gate remains unmet. Pinned compiler archive verified and unpacked at work/toolchain-blood-0.0.28/bin/blood.exe; cache at work/blood-cache-list. To rerun locally: set BLOOD_CACHE_DIR to that absolute path, BLOOD_OFFLINE=1, BLOOD_JOBS=2, BLOOD_NO_VERDICT_CACHE=1; in the working directory run blood check and blood test --engine vm --timeout 30. Next implementation v0.13.0 binomial European/American option trees. Windows SDK/MSVC libraries required for actual native tests; user informed. Do not publish before 20 milestones and final native evidence.
+Batch checkpoint: ten of 20 Batch I milestones (v0.3.0–v0.12.0) implemented and VM-verified, none marked final because native SDK/linking and benchmark gate remains unmet. Pinned compiler archive verified and unpacked at work/toolchain-blood-0.0.28/bin/blood.exe; cache at work/blood-cache-list. To rerun locally: set BLOOD_CACHE_DIR to that absolute path, BLOOD_OFFLINE=1, BLOOD_JOBS=2, BLOOD_NO_VERDICT_CACHE=1; in the working directory run blood check and blood test --engine vm --timeout 30. Next implementation v0.13.0 binomial European/American option trees. Windows SDK/MSVC libraries required for actual native tests; user informed. Do not publish before 20 milestones and final native evidence.
 
 v0.13.0 draft: original recombining binomial pricing, European and grid-American exercise, deterministic zero-volatility path, stable probability and log-grid spot calculation, convergence diagnostics. Ten dedicated VM tests passed; after two benchmark workloads complete check and VM regression passed 158/158, zero failed/skipped/refused. Docs/trees.md. Native gate pending SDK. No commits.
 
@@ -49,4 +49,30 @@ v0.21.0 draft: bounded-simplex Euclidean projection, long-only box-constrained m
 
 v0.22.0 draft: bounded grid and local refinement flat volatility fit with residual and search diagnostics; four integrated cross-module financial consistency tests. Five isolated calibration and four isolated integration tests passed. Added benchmark workload and updated README/change notes. Complete package check passed and full VM regression 240/240, zero failed/skipped/refused. Native retry on four integration tests picked 4, executed 0, passed 0, refused 4 because lld-link could not open Windows SDK/MSVC import libraries kernel32.lib, synchronization.lib, bcrypt.lib, ws2_32.lib, legacy_stdio_definitions.lib, msvcrt.lib, ucrt.lib and vcruntime.lib. Native benchmark timings and platform gates are unfulfilled. No commit or version bump. A redundant VM rerun is logging separately after temporary execution connection reset.
 
-Publication decision: user requested a single commit now after the 20 Batch I implementation milestones. The commit is a development candidate, not a native-validated release; package version and release tag remain unchanged. Final VM evidence: 240/240 passed (two full runs). GitHub Actions native validation is pending.
+v0.23.0 draft: positive-coordinate risk budgeting, Euler risk attribution, shrinkage and ridge covariance conditioning with SPD checks. Six isolated tests, two defined benchmark workloads and full package check + 246/246 VM regression passed, zero failed/skipped/refused. Native and release gates remain pending. No commits.
+
+Batch I publication: at user request, single development commit 90093024dc51a9ce72446750399b461dc62e3e70 was pushed and verified on main. 240/240 VM tests passed. Native CI run 53249091108 in progress at publication. No release tag yet.
+
+Batch I CI verified: GitHub Actions run 53249091108/job 164901942247 completed success; actual Linux x86_64 Blood 0.0.28 check, 240/240 VM, 240/240 native, 49 benchmarks (-O3) measured on AMD EPYC 7763, samples=3. Raw extracted evidence in docs/batch1-ci.md. Windows linker still pending. No release tag or package metadata bump; do not claim release.
+
+v0.24.0 draft: interval-uncertainty robust mean variance with turnover proximal mapping; finite-scenario CVaR plus turnover and nominal return reward, numerical objective lower bound and explicit gap/iteration status. Seven dedicated VM tests passed, two benchmark workloads defined, package check and full VM regression 253/253 passed, zero failed/skipped/refused. No intermediate commit.
+
+v0.25 draft: European implicit/Crank-Nicolson spot-grid PDE, Rannacher start, checked tridiagonal elimination, American projected SOR with complementarity residual, grid diagnostics. Six isolated tests and full package VM regression 259/259 passed, zero failed/skipped/refused, two defined workloads. No intermediate commit.
+
+v0.26 draft: exact observation-grid compound Poisson lognormal jump diffusion, conditional European mixture with analytic tail diagnostics, discrete Asian/geometric/lookback/barrier pricing and seeded uncertainty. Six isolated and 265/265 full VM tests passed, package check passed, no failures/skips/refusals; two workloads defined. No intermediate commit.
+
+v0.27 draft: validated Markov transitions, propagation, stationary iteration and Gaussian hidden-regime filtering; six isolated tests and full VM regression 271/271 passed, package check passed; two workloads defined. No intermediate commit.
+
+v0.28 draft: AR least squares, conditional ARMA residuals and bounded pattern search, multi-step forecast standard errors, ACF and Ljung-Box. Five isolated and 276/276 complete VM tests passed, zero failed/skipped/refused; check passed and two benchmark workloads defined. No intermediate commit.
+
+v0.29 draft: finite discounted MDP validation, finite horizon backward induction, value iteration with residual bound, policy evaluation and iteration. Five isolated and complete 281/281 VM regression passed, package check passed; two benchmark workloads defined. No intermediate commit.
+
+v0.30 draft: Original numeric OHLCV CSV and checksummed binary data, six focused pure tests, one separately tagged native-only filesystem effect test (not run in VM), two defined workloads. Package check and VM result: ok listed=0 picked=287 executed=287 passed=287 failed=0 skipped=0 refused=0. Native gate pending; no intermediate commit.
+
+v0.31 draft: Integer deterministic price-time matching, FOK and IOC, quantity reduction, aggregate levels, six focused tests. Package check and VM result: ok listed=0 picked=293 executed=293 passed=293 failed=0 skipped=0 refused=0. Native gate pending; no intermediate commit.
+
+v0.32 draft: Deterministic replay, timestamp ordering, snapshots and microstructure, trade VWAP, four focused tests. Package check and VM result: ok listed=0 picked=297 executed=297 passed=297 failed=0 skipped=0 refused=0. Native gate pending; no intermediate commit.
+
+Combined release-candidate preflight: package check and original combined VM regression 334/334 passed, zero failed/skipped/refused. Three additional audit tests passed separately; expanded final preflight running. Sequential milestone archive validation continues separately. No release or intermediate commit.
+
+Final v1.0.0-rc.1 headless candidate: package check + 337/337 complete VM tests passed, zero failed/skipped/refused. Windows Blood 0.0.28 VM. One separately tagged native-only MemFs test remains for native CI. The separate optional UI app is unverified, and platform/benchmark gates remain pending. Individual archival regressions through v0.33 verified; later staged modules passed isolated tests and the combined candidate passed all 337. See docs/batch2-vm.md. No stable tag.

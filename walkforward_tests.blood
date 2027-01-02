@@ -1,0 +1,45 @@
+namespace bloodfin.walkforward
+priv fn bar(t:u64,p:u64)->bloodfin.marketdata.Bar{bloodfin.marketdata.Bar{time:t,instrument:1,open:p,close:p,high:p,low:p,volume:100}}
+priv fn config(expand:bool)->Config{Config{train:4,test_size:2,expanding:expand,max_folds:10,execution:bloodfin.backtest.Config{initial_cash:1000,fee:0,slippage_ticks:0,participation_bps:10000}}}
+priv fn candidates()->[Candidate;2]{[Candidate{fast:1,slow:2,quantity:2},Candidate{fast:1,slow:3,quantity:2}]}
+test "rolling and expanding windows have exact disjoint test boundaries"{
+    let bars=[bar(1,100),bar(2,110),bar(3,120),bar(4,130),bar(5,140),bar(6,150),bar(7,160),bar(8,170),bar(9,180)]
+    let .Ok(r)=run(bars,candidates(),config(false))else{assert false
+        return}
+    let .Ok(e)=run(bars,candidates(),config(true))else{assert false
+        return}
+    assert r.folds.len()==2 && r.evaluated_bars==4
+    assert r.folds[0].train_start==0 && r.folds[0].test_start==4 && r.folds[0].test_end==6
+    assert r.folds[1].train_start==2 && e.folds[1].train_start==0 && r.folds[1].test_start==6 && r.folds[1].test_end==8
+}
+test "future price perturbation cannot alter earlier selection or score"{
+    let a=[bar(1,100),bar(2,110),bar(3,120),bar(4,130),bar(5,140),bar(6,150),bar(7,160),bar(8,170)]
+    let b=[bar(1,100),bar(2,110),bar(3,120),bar(4,130),bar(5,140),bar(6,150),bar(7,80),bar(8,70)]
+    let .Ok(x)=run(a,candidates(),config(false))else{assert false
+        return}
+    let .Ok(y)=run(b,candidates(),config(false))else{assert false
+        return}
+    assert x.folds[0].selected==y.folds[0].selected && x.folds[0].testing.total_return==y.folds[0].testing.total_return
+    assert x.folds[1].selected==y.folds[1].selected && x.folds[1].training_return==y.folds[1].training_return
+    assert x.folds[1].testing.total_return!=y.folds[1].testing.total_return
+}
+test "fold opens at first test bar using prior close and resets cash"{
+    let bars=[bar(1,100),bar(2,110),bar(3,120),bar(4,130),bar(5,140),bar(6,150),bar(7,160),bar(8,170)]
+    let .Ok(r)=run(bars,candidates(),config(false))else{assert false
+        return}
+    assert r.folds[0].selected==0 && r.folds[0].testing.trades==1
+    assert (r.folds[0].testing.total_return-0.02).abs()<1e-12
+    assert (r.folds[1].testing.total_return-0.02).abs()<1e-12
+    assert (r.compounded_independent_return-0.0404).abs()<1e-12 && r.positive_folds==2
+}
+test "tie uses first candidate and constant return sharpe absent"{
+    let bars=[bar(1,100),bar(2,100),bar(3,100),bar(4,100),bar(5,100),bar(6,100)]
+    let .Ok(r)=run(bars,candidates(),config(false))else{assert false
+        return}
+    assert r.folds[0].selected==0 && r.folds[0].testing.sharpe_unannualized is .None && r.folds[0].testing.trades==0
+}
+test "insufficient history and invalid slow window are rejected"{
+    let b=[bar(1,1),bar(2,1),bar(3,1),bar(4,1),bar(5,1)]
+    assert run(b,candidates(),config(false)) is .Err(.InsufficientHistory)
+    assert run([bar(1,1),bar(2,1),bar(3,1),bar(4,1),bar(5,1),bar(6,1)],[Candidate{fast:1,slow:5,quantity:1}],config(false)) is .Err(.InvalidConfig)
+}

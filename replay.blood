@@ -1,0 +1,70 @@
+namespace bloodfin.replay
+@derive(Copy)
+pub enum Action{Submit(bloodfin.book.Request),Cancel(u64),Reduce(u64,u64)}
+@derive(Copy)
+pub struct Event{pub timestamp:u64,pub action:Action}
+@derive(Copy)
+pub enum ReplayError{InvalidOrder,Capacity,BookFailure,Overflow,NonFinite}
+@derive(Copy)
+pub struct Snapshot{pub timestamp:u64,pub ordinal:u64,pub bid:Option<bloodfin.book.Level>,pub ask:Option<bloodfin.book.Level>,pub spread:Option<u64>,pub midpoint:Option<f64>,pub imbalance:Option<f64>,pub microprice:Option<f64>}
+@derive(Copy)
+pub struct TimedFill{pub time:u64,pub ordinal:u64,pub fill:bloodfin.book.Fill}
+pub struct Report{pub snapshots:Vec<Snapshot>,pub fills:Vec<TimedFill>,pub total_volume:u64,pub vwap:Option<f64>,pub live_orders:Vec<bloodfin.book.Resting>}
+pub fn snapshot(b:bloodfin.book.Book,time:u64,ordinal:u64)->Result<Snapshot,ReplayError>{
+    let .Ok(bids)=b.levels(.Buy)else{return .Err(.Overflow)}
+    let .Ok(asks)=b.levels(.Sell)else{return .Err(.Overflow)}
+    let bid:Option<bloodfin.book.Level>=if bids.len()>0{.Some(bids[0])}else{.None}
+    let ask:Option<bloodfin.book.Level>=if asks.len()>0{.Some(asks[0])}else{.None}
+    let spread:Option<u64>=.None
+    let midpoint:Option<f64>=.None
+    let imbalance:Option<f64>=.None
+    let microprice:Option<f64>=.None
+    if bid is .Some(x){
+        if ask is .Some(y){
+            if y.price<=x.price{return .Err(.BookFailure)}
+            spread=.Some(y.price-x.price)
+            let a=x.price.to_f64()
+            let c=y.price.to_f64()
+            let w=x.quantity.to_f64()
+            let z=y.quantity.to_f64()
+            let weight=w/(w+z)
+            midpoint=.Some(0.5*a+0.5*c)
+            imbalance=.Some(2.0*weight-1.0)
+            microprice=.Some((1.0-weight)*a+weight*c)
+        }
+    }
+    .Ok(Snapshot{timestamp:time,ordinal,bid,ask,spread,midpoint,imbalance,microprice})
+}
+pub fn run(events:[Event],capacity:u64)->Result<Report,ReplayError>{
+    if events.len()>100000{return .Err(.Capacity)}
+    let .Ok(b)=bloodfin.book.Book.new(capacity)else{return .Err(.Capacity)}
+    let snapshots=Vec.new<Snapshot>()
+    let fills=Vec.new<TimedFill>()
+    let volume:u64=0
+    let notional=bloodfin.numerics.Sum.new()
+    for i in 0..events.len(){
+        let e=events[i]
+        if i>0 && e.timestamp<events[i-1].timestamp{return .Err(.InvalidOrder)}
+        match e.action{
+            .Submit(q)=>{
+                let .Ok(r)=b.submit(q)else{return .Err(.BookFailure)}
+                for f in r.fills{
+                    if volume>18446744073709551615u64-f.quantity{return .Err(.Overflow)}
+                    volume+=f.quantity
+                    if !notional.add(f.price.to_f64()*f.quantity.to_f64()){return .Err(.NonFinite)}
+                    fills.push(TimedFill{time:e.timestamp,ordinal:i,fill:f})
+                }
+            },
+            .Cancel(id)=>{if b.cancel(id) is .Err(_){return .Err(.BookFailure)}},
+            .Reduce(id,q)=>{if b.reduce(id,q) is .Err(_){return .Err(.BookFailure)}}
+        }
+        let .Ok(s)=snapshot(b,e.timestamp,i)else{return .Err(.BookFailure)}
+        snapshots.push(s)
+    }
+    let vwap:Option<f64>=.None
+    if volume>0{
+        let .Ok(v)=notional.value()else{return .Err(.NonFinite)}
+        vwap=.Some(v/volume.to_f64())
+    }
+    .Ok(Report{snapshots,fills,total_volume:volume,vwap,live_orders:b.active()})
+}

@@ -1,0 +1,63 @@
+namespace bloodfin.robust
+priv fn near_rob(a:f64,b:f64,tol:f64)->bool{(a-b).abs()<=tol}
+test "turnover proximal zero cost reduces to simplex projection"{
+    let .Ok(w)=turnover_prox([0.8f64,0.4,-0.1],[0.5f64,0.3,0.2],[0.0f64,0.0,0.0],[1.0f64,1.0,1.0],0.0)else{assert false
+        return}
+    assert near_rob(w[0],0.7,1e-12) && near_rob(w[1],0.3,1e-12) && w[2]==0.0
+}
+test "proximal turnover soft threshold exact two asset result"{
+    let .Ok(w)=turnover_prox([0.8f64,0.2],[0.5f64,0.5],[0.0f64,0.0],[1.0f64,1.0],0.1)else{assert false
+        return}
+    assert near_rob(w[0],0.7,1e-12) && near_rob(w[1],0.3,1e-12)
+    let .Ok(x)=turnover_prox([0.8f64,0.2],[0.5f64,0.5],[0.0f64,0.0],[1.0f64,1.0],0.4)else{assert false
+        return}
+    assert near_rob(x[0],0.5,1e-12) && near_rob(x[1],0.5,1e-12)
+}
+test "robust mean variance analytic two asset with turnover penalty"{
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[0.04f64,0.0,0.0,0.09])else{assert false
+        return}
+    let .Ok(r)=mean_variance(c,[0.06f64,0.1],[0.01f64,0.02],[0.4f64,0.6],[0.0f64,0.0],[1.0f64,1.0],Config{risk_aversion:2.0,turnover_penalty:0.01,tolerance:1e-10,max_iterations:1000})else{assert false
+        return}
+    // w>prior, derivative 2*(.13w-.09)-(.05-.08)+.02=0.
+    assert r.status is .Converged
+    assert near_rob(r.weights[0],0.13/0.26,1e-8)
+    assert near_rob(r.turnover,0.2,1e-8)
+    assert r.worst_return<r.nominal_return
+}
+test "high turnover cost preserves feasible prior weights"{
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[0.04f64,0.0,0.0,0.09])else{assert false
+        return}
+    let .Ok(r)=mean_variance(c,[0.06f64,0.1],[0.0f64,0.0],[0.2f64,0.8],[0.0f64,0.0],[1.0f64,1.0],Config{risk_aversion:2.0,turnover_penalty:1.0,tolerance:1e-10,max_iterations:1000})else{assert false
+        return}
+    assert r.status is .Converged
+    assert near_rob(r.turnover,0.0,1e-12)
+    assert near_rob(r.weights[0],0.2,1e-12)
+}
+test "CVaR lower bound and optimum for uniformly superior asset"{
+    let .Ok(s)=bloodfin.linalg.Matrix.from_row_major(3,2,[0.01f64,-0.03,0.02,-0.02,0.03,-0.01])else{assert false
+        return}
+    let .Ok(r)=tail_optimize(s,[0.02f64,-0.02],[0.5f64,0.5],[0.0f64,0.0],[1.0f64,1.0],TailConfig{confidence:0.5,return_reward:0.0,turnover_penalty:0.0,initial_step:10.0,tolerance:1e-9,max_iterations:100})else{assert false
+        return}
+    assert r.status is .Converged
+    assert near_rob(r.weights[0],1.0,1e-9)
+    assert near_rob(r.expected_shortfall,-(0.01+0.5*0.02)/1.5,1e-10)
+    assert r.gap<=1e-9
+}
+test "CVaR symmetric opposing loss scenarios with diversified optimum"{
+    let .Ok(s)=bloodfin.linalg.Matrix.from_row_major(2,2,[-0.2f64,0.0,0.0,-0.2])else{assert false
+        return}
+    let .Ok(r)=tail_optimize(s,[0.0f64,0.0],[0.5f64,0.5],[0.0f64,0.0],[1.0f64,1.0],TailConfig{confidence:0.5,return_reward:0.0,turnover_penalty:0.0,initial_step:0.2,tolerance:1e-5,max_iterations:200})else{assert false
+        return}
+    assert near_rob(r.objective,0.1,1e-12)
+    assert r.lower_bound<=r.objective+1e-12
+    assert near_rob(r.weights[0],0.5,1e-12)
+}
+test "tail optimiser truthful iteration limit and invalid confidence"{
+    let .Ok(s)=bloodfin.linalg.Matrix.from_row_major(2,2,[0.1f64,-0.1,0.2,-0.05])else{assert false
+        return}
+    let c=TailConfig{confidence:0.5,return_reward:0.0,turnover_penalty:0.0,initial_step:0.1,tolerance:1e-12,max_iterations:1}
+    let .Ok(r)=tail_optimize(s,[0.1f64,-0.1],[0.5f64,0.5],[0.0f64,0.0],[1.0f64,1.0],c)else{assert false
+        return}
+    assert r.status is .IterationLimit && r.gap>1e-12
+    assert tail_optimize(s,[0.1f64,-0.1],[0.5f64,0.5],[0.0f64,0.0],[1.0f64,1.0],TailConfig{confidence:1.0,..c}) is .Err(.InvalidInput)
+}

@@ -1,0 +1,263 @@
+namespace bloodfin.robust
+
+@derive(Copy)
+pub enum RobustError{InvalidInput,InvalidShape,InvalidCovariance,NonFinite,Infeasible}
+@derive(Copy)
+pub enum Status{Converged,IterationLimit}
+@derive(Copy)
+pub struct Config{pub risk_aversion:f64,pub turnover_penalty:f64,pub tolerance:f64,pub max_iterations:u64}
+pub struct Report{pub weights:Vec<f64>,pub objective:f64,pub nominal_return:f64,pub worst_return:f64,pub variance:f64,pub turnover:f64,pub stationarity:f64,pub iterations:u64,pub status:Status}
+priv fn sum(xs:[f64])->Option<f64>{
+    let s=bloodfin.numerics.Sum.new()
+    for v in xs{if !s.add(v){return .None}}
+    match s.value(){.Ok(v)=>.Some(v),.Err(_)=>.None}
+}
+priv fn feasible(lo:[f64],hi:[f64])->bool{
+    if lo.len()==0 || lo.len()!=hi.len(){return false}
+    for i in 0..lo.len(){
+        if !lo[i].is_finite() || !hi[i].is_finite() || lo[i]<0.0 || hi[i]>1.0 || lo[i]>hi[i]{return false}
+    }
+    let .Some(a)=sum(lo)else{return false}
+    let .Some(b)=sum(hi)else{return false}
+    a<=1.0 && b>=1.0
+}
+priv fn prior_valid(w:[f64])->bool{
+    for v in w{if !v.is_finite() || v<0.0 || v>1.0{return false}}
+    let .Some(s)=sum(w)else{return false}
+    (s-1.0).abs()<=1e-10
+}
+priv fn soft(x:f64,tau:f64)->f64{
+    if x>tau{x-tau}else if x< -tau{x+tau}else{0.0}
+}
+// Proximal mapping of tau*sum(|w-prior|) plus bounded simplex indicator.
+// Lagrange multiplier on the sum constraint is found by monotone bisection.
+pub fn turnover_prox(z:[f64],prior:[f64],lo:[f64],hi:[f64],tau:f64)->Result<Vec<f64>,RobustError>{
+    if z.len()!=prior.len() || z.len()!=lo.len() || z.len()!=hi.len(){return .Err(.InvalidShape)}
+    if !tau.is_finite() || tau<0.0 || !prior_valid(prior){return .Err(.InvalidInput)}
+    if !feasible(lo,hi){return .Err(.Infeasible)}
+    let left=0.0f64
+    let right=0.0f64
+    for i in 0..z.len(){
+        if !z[i].is_finite(){return .Err(.NonFinite)}
+        let a=z[i]-hi[i]-tau
+        let b=z[i]-lo[i]+tau
+        if !a.is_finite() || !b.is_finite(){return .Err(.NonFinite)}
+        if i==0 || a<left{left=a}
+        if i==0 || b>right{right=b}
+    }
+    let w=Vec.filled<f64>(z.len(),0.0)
+    for it in 0..160{
+        let mid=left*0.5+right*0.5
+        for i in 0..z.len(){w[i]=(prior[i]+soft((z[i]-mid)-prior[i],tau)).max(lo[i]).min(hi[i])}
+        let .Some(s)=sum(w)else{return .Err(.NonFinite)}
+        if (s-1.0).abs()<=1e-13{return .Ok(w)}
+        if s>1.0{left=mid}else{right=mid}
+    }
+    let .Some(s)=sum(w)else{return .Err(.NonFinite)}
+    if (s-1.0).abs()>1e-11{return .Err(.NonFinite)}
+    .Ok(w)
+}
+// Long-only interval uncertainty: worst-case mu_i is nominal mu_i - radius_i.
+// A turnover cost multiplies total absolute weight changes, not half turnover.
+pub fn mean_variance(cov:bloodfin.linalg.Matrix,mu:[f64],radius:[f64],prior:[f64],lo:[f64],hi:[f64],cfg:Config)->Result<Report,RobustError>{
+    let n=mu.len()
+    if n==0 || cov.rows()!=n || cov.cols()!=n || radius.len()!=n || prior.len()!=n || lo.len()!=n || hi.len()!=n{return .Err(.InvalidShape)}
+    if !cfg.risk_aversion.is_finite() || cfg.risk_aversion<=0.0 || !cfg.turnover_penalty.is_finite() || cfg.turnover_penalty<0.0 ||
+        !cfg.tolerance.is_finite() || cfg.tolerance<=0.0 || cfg.max_iterations==0 || cfg.max_iterations>100000 || !prior_valid(prior){return .Err(.InvalidInput)}
+    if !feasible(lo,hi){return .Err(.Infeasible)}
+    let worst_mu=Vec.new<f64>()
+    for i in 0..n{
+        if !mu[i].is_finite() || !radius[i].is_finite() || radius[i]<0.0{return .Err(.InvalidInput)}
+        let m=mu[i]-radius[i]
+        if !m.is_finite(){return .Err(.NonFinite)}
+        worst_mu.push(m)
+    }
+    let maxrow=0.0f64
+    for i in 0..n{
+        let s=bloodfin.numerics.Sum.new()
+        for j in 0..n{
+            let .Ok(v)=cov.get(i,j)else{return .Err(.InvalidShape)}
+            if !s.add(v.abs()){return .Err(.NonFinite)}
+        }
+        let .Ok(v)=s.value()else{return .Err(.NonFinite)}
+        maxrow=maxrow.max(v)
+    }
+    if maxrow<=0.0{return .Err(.InvalidCovariance)}
+    let .Ok(scaled)=cov.scale(1.0/maxrow)else{return .Err(.InvalidCovariance)}
+    if bloodfin.linalg.cholesky(scaled,1e-12) is .Err(_){return .Err(.InvalidCovariance)}
+    let l=cfg.risk_aversion*maxrow
+    let tau=cfg.turnover_penalty/l
+    if !l.is_finite() || l<=0.0 || !tau.is_finite(){return .Err(.NonFinite)}
+    let w=match turnover_prox(prior,prior,lo,hi,0.0){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+    let residual=0.0f64
+    let iterations:u64=0
+    let status=Status.IterationLimit
+    for i in 0..cfg.max_iterations{
+        let .Ok(cw)=bloodfin.linalg.matvec(cov,w)else{return .Err(.NonFinite)}
+        let z=Vec.new<f64>()
+        for j in 0..n{
+            let v=w[j]-(cfg.risk_aversion*cw[j]-worst_mu[j])/l
+            if !v.is_finite(){return .Err(.NonFinite)}
+            z.push(v)
+        }
+        let next=match turnover_prox(z,prior,lo,hi,tau){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+        residual=0.0
+        for j in 0..n{residual=residual.max(l*(next[j]-w[j]).abs())}
+        if !residual.is_finite(){return .Err(.NonFinite)}
+        iterations=i+1
+        if residual<=cfg.tolerance{status=.Converged
+            break}
+        if iterations<cfg.max_iterations{w=next}
+    }
+    let .Ok(cw)=bloodfin.linalg.matvec(cov,w)else{return .Err(.NonFinite)}
+    let .Ok(v)=bloodfin.linalg.dot(w,cw)else{return .Err(.NonFinite)}
+    let .Ok(nominal_return)=bloodfin.linalg.dot(w,mu)else{return .Err(.NonFinite)}
+    let .Ok(worst_return)=bloodfin.linalg.dot(w,worst_mu)else{return .Err(.NonFinite)}
+    let ts=bloodfin.numerics.Sum.new()
+    for i in 0..n{if !ts.add((w[i]-prior[i]).abs()){return .Err(.NonFinite)}}
+    let .Ok(turnover)=ts.value()else{return .Err(.NonFinite)}
+    let obj=0.5*cfg.risk_aversion*v-worst_return+cfg.turnover_penalty*turnover
+    if v<0.0 || !obj.is_finite(){return .Err(.NonFinite)}
+    .Ok(Report{weights:w,objective:obj,nominal_return,worst_return,variance:v,turnover,stationarity:residual,iterations,status})
+}
+
+@derive(Copy)
+pub struct TailConfig{pub confidence:f64,pub return_reward:f64,pub turnover_penalty:f64,pub initial_step:f64,pub tolerance:f64,pub max_iterations:u64}
+pub struct TailReport{pub weights:Vec<f64>,pub expected_shortfall:f64,pub expected_return:f64,pub turnover:f64,pub objective:f64,pub lower_bound:f64,pub gap:f64,pub iterations:u64,pub status:Status}
+@derive(Copy)
+priv struct ScenarioLoss{pub loss:f64,pub index:u64}
+priv fn shift_down(mut a:Vec<ScenarioLoss>,r0:u64,end:u64){
+    let r=r0
+    while r<end/2{
+        let c=2*r+1
+        if c+1<end && a[c+1].loss>a[c].loss{c+=1}
+        if a[r].loss>=a[c].loss{return}
+        let tmp=a[r]
+        a[r]=a[c]
+        a[c]=tmp
+        r=c
+    }
+}
+priv fn sort_losses(mut a:Vec<ScenarioLoss>){
+    let p=a.len()/2
+    while p>0{p-=1
+        shift_down(mut a,p,a.len())}
+    let e=a.len()
+    while e>1{e-=1
+        let tmp=a[0]
+        a[0]=a[e]
+        a[e]=tmp
+        shift_down(mut a,0,e)}
+}
+priv fn tail_value_gradient(returns:bloodfin.linalg.Matrix,w:[f64],confidence:f64)->Option<(f64,Vec<f64>)>{
+    let .Ok(pnl)=bloodfin.linalg.matvec(returns,w)else{return .None}
+    let a=Vec.new<ScenarioLoss>()
+    for i in 0..pnl.len(){a.push(ScenarioLoss{loss:-pnl[i],index:i})}
+    sort_losses(mut a)
+    let tail=(1.0-confidence)*a.len().to_f64()
+    let remain=tail
+    let g=Vec.filled<f64>(w.len(),0.0)
+    let s=bloodfin.numerics.Sum.new()
+    let i=a.len()
+    while i>0 && remain>0.0{
+        i-=1
+        let fraction=remain.min(1.0)/tail
+        if !s.add(a[i].loss*fraction){return .None}
+        for j in 0..w.len(){
+            let .Ok(r)=returns.get(a[i].index,j)else{return .None}
+            g[j]=g[j]-r*fraction
+            if !g[j].is_finite(){return .None}
+        }
+        remain-=remain.min(1.0)
+    }
+    let .Ok(v)=s.value()else{return .None}
+    .Some((v,g))
+}
+// Minimise the affine subgradient support over a bounded simplex by filling
+// capacity at the lowest gradient entries first. n<=512 keeps sort bounded.
+priv fn linear_min(g:[f64],lo:[f64],hi:[f64])->Option<f64>{
+    let idx=Vec.new<u64>()
+    for i in 0..g.len(){idx.push(i)}
+    for i in 1..idx.len(){
+        let k=i
+        while k>0 && g[idx[k]]<g[idx[k-1]]{
+            let tmp=idx[k]
+            idx[k]=idx[k-1]
+            idx[k-1]=tmp
+            k-=1
+        }
+    }
+    let .Some(low)=sum(lo)else{return .None}
+    let x=lo.to_vec()
+    let remaining=1.0-low
+    for j in idx{
+        let take=remaining.min(hi[j]-lo[j])
+        x[j]=x[j]+take
+        remaining-=take
+    }
+    if remaining>1e-11{return .None}
+    match bloodfin.linalg.dot(g,x){.Ok(v)=>.Some(v),.Err(_)=>.None}
+}
+// Equal-weight finite-scenario CVaR + turnover cost - mean return reward.
+// Use projected subgradient descent and track a convex support lower bound.
+// Never declare convergence merely from small iterates or exhausted budget.
+pub fn tail_optimize(returns:bloodfin.linalg.Matrix,mu:[f64],prior:[f64],lo:[f64],hi:[f64],cfg:TailConfig)->Result<TailReport,RobustError>{
+    let n=returns.cols()
+    if n>512 || n!=mu.len() || n!=prior.len() || n!=lo.len() || n!=hi.len(){return .Err(.InvalidShape)}
+    if !cfg.confidence.is_finite() || cfg.confidence<=0.0 || cfg.confidence>=1.0 ||
+        !cfg.return_reward.is_finite() || cfg.return_reward<0.0 || !cfg.turnover_penalty.is_finite() || cfg.turnover_penalty<0.0 ||
+        !cfg.initial_step.is_finite() || cfg.initial_step<=0.0 || !cfg.tolerance.is_finite() || cfg.tolerance<=0.0 ||
+        cfg.max_iterations==0 || cfg.max_iterations>100000 || !prior_valid(prior){return .Err(.InvalidInput)}
+    if !feasible(lo,hi){return .Err(.Infeasible)}
+    for m in mu{if !m.is_finite(){return .Err(.NonFinite)}}
+    let w=match turnover_prox(prior,prior,lo,hi,0.0){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+    let best=w.clone()
+    let best_obj=0.0f64
+    let best_es=0.0f64
+    let best_return=0.0f64
+    let best_turnover=0.0f64
+    let lower=0.0f64
+    let gap=0.0f64
+    let iterations:u64=0
+    let status=Status.IterationLimit
+    for it in 0..cfg.max_iterations{
+        let .Some((es,g))=tail_value_gradient(returns,w,cfg.confidence)else{return .Err(.NonFinite)}
+        let .Ok(ret)=bloodfin.linalg.dot(mu,w)else{return .Err(.NonFinite)}
+        let ts=bloodfin.numerics.Sum.new()
+        for j in 0..n{
+            let d=w[j]-prior[j]
+            let sign=if d>0.0{1.0}else if d<0.0{-1.0}else{0.0}
+            if !ts.add(d.abs()){return .Err(.NonFinite)}
+            g[j]=g[j]-cfg.return_reward*mu[j]+cfg.turnover_penalty*sign
+            if !g[j].is_finite(){return .Err(.NonFinite)}
+        }
+        let .Ok(turnover)=ts.value()else{return .Err(.NonFinite)}
+        let obj=es-cfg.return_reward*ret+cfg.turnover_penalty*turnover
+        if !obj.is_finite(){return .Err(.NonFinite)}
+        if it==0 || obj<best_obj{
+            best=w.clone()
+            best_obj=obj
+            best_es=es
+            best_return=ret
+            best_turnover=turnover
+        }
+        let .Ok(gw)=bloodfin.linalg.dot(g,w)else{return .Err(.NonFinite)}
+        let .Some(minimum)=linear_min(g,lo,hi)else{return .Err(.NonFinite)}
+        let bound=obj+minimum-gw
+        if !bound.is_finite(){return .Err(.NonFinite)}
+        if it==0 || bound>lower{lower=bound}
+        gap=(best_obj-lower).max(0.0)
+        iterations=it+1
+        if gap<=cfg.tolerance{status=.Converged
+            break}
+        let step=cfg.initial_step/(iterations.to_f64()).sqrt()
+        let z=Vec.new<f64>()
+        for j in 0..n{
+            let v=w[j]-step*g[j]
+            if !v.is_finite(){return .Err(.NonFinite)}
+            z.push(v)
+        }
+        w=match turnover_prox(z,prior,lo,hi,0.0){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+    }
+    .Ok(TailReport{weights:best,expected_shortfall:best_es,expected_return:best_return,turnover:best_turnover,objective:best_obj,lower_bound:lower,gap,iterations,status})
+}

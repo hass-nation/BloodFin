@@ -1,0 +1,25 @@
+namespace bloodfin_research_example
+@derive(Copy)
+pub enum DemoError{Pricing,Data,Backtest}
+@derive(Copy)
+pub struct Demo{pub call:f64,pub put:f64,pub final_equity:u64,pub fill_count:u64}
+pub fn research()->Result<Demo,DemoError>{
+    let p=bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:0.2}
+    let .Some(call)=bloodfin.pricing.price(.Call,p)else{return .Err(.Pricing)}
+    let .Some(put)=bloodfin.pricing.price(.Put,p)else{return .Err(.Pricing)}
+    let .Ok(bars)=bloodfin.marketdata.from_csv(b"time,instrument,open,high,low,close,volume\n1,1,100,100,100,100,100\n2,1,110,120,110,120,100\n3,1,130,130,125,125,100")else{return .Err(.Data)}
+    let .Ok(r)=bloodfin.backtest.run(bars,[Option.Some(5u64),.Some(0),.None],bloodfin.backtest.Config{initial_cash:1000,fee:2,slippage_ticks:1,participation_bps:10000})else{return .Err(.Backtest)}
+    .Ok(Demo{call,put,final_equity:r.points[r.points.len()-1].equity,fill_count:r.fills.len()})
+}
+pub fn main() needs {std.sys.Stdio} fails {std.sys.IoError}{
+    match research(){
+        .Ok(r)=>{std.sys.Stdio.write_out("Synthetic research only\nCall: ${r.call}\nPut: ${r.put}\nFinal equity (tick-lot units): ${r.final_equity}\nFills: ${r.fill_count}\n")?},
+        .Err(_)=>{std.sys.Stdio.write_out("Research inputs rejected\n")?}
+    }
+}
+test "separate consumer imports pricing and data backtest APIs"{
+    let .Ok(r)=research()else{assert false
+        return}
+    assert (r.call-9.227005508154036).abs()<1e-8
+    assert r.final_equity==1086 && r.fill_count==2
+}

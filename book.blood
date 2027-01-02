@@ -1,0 +1,165 @@
+namespace bloodfin.book
+@derive(Copy)
+pub enum Side{Buy,Sell}
+@derive(Copy)
+pub enum Kind{Limit,Market}
+@derive(Copy)
+pub enum TimeInForce{GTC,IOC,FOK}
+@derive(Copy)
+pub enum BookError{InvalidOrder,DuplicateId,UnknownOrder,InvalidAmend,Capacity,Overflow}
+@derive(Copy)
+pub struct Request{pub id:u64,pub side:Side,pub kind:Kind,pub tif:TimeInForce,pub price:u64,pub quantity:u64}
+@derive(Copy)
+pub struct Resting{pub id:u64,pub side:Side,pub price:u64,pub remaining:u64,pub sequence:u64}
+@derive(Copy)
+pub struct Fill{pub maker:u64,pub taker:u64,pub price:u64,pub quantity:u64,pub sequence:u64}
+pub struct Execution{pub fills:Vec<Fill>,pub filled:u64,pub resting:u64,pub cancelled:u64}
+@derive(Copy)
+pub struct Level{pub price:u64,pub quantity:u64,pub orders:u64}
+pub struct Book{priv orders:Vec<Resting>,priv ids:Vec<u64>,priv next:u64,priv limit:u64}
+pub fn Book.new(limit:u64)->Result<Book,BookError>{
+    if limit==0 || limit>100000{return .Err(.Capacity)}
+    .Ok(Book{orders:Vec.new<Resting>(),ids:Vec.new<u64>(),next:1,limit})
+}
+priv fn opposite(a:Side,b:Side)->bool{
+    (a is .Buy && b is .Sell)||(a is .Sell && b is .Buy)
+}
+priv fn crossed(q:Request,r:Resting)->bool{
+    r.remaining>0 && opposite(q.side,r.side) && (q.kind is .Market || (q.side is .Buy && q.price>=r.price) || (q.side is .Sell && q.price<=r.price))
+}
+priv fn priority(a:Resting,b:Resting)->bool{
+    if a.price==b.price{return a.sequence<b.sequence}
+    if a.side is .Buy{a.price>b.price}else{a.price<b.price}
+}
+priv fn sorted(b:Book,indices:Vec<u64>)->Vec<u64>{
+    let n=indices.len()
+    let src=indices.clone()
+    let dst=Vec.new<u64>()
+    for i in 0..n{dst.push(0)}
+    let width:u64=1
+    while width<n{
+        let start:u64=0
+        while start<n{
+            let mid=if start+width<n{start+width}else{n}
+            let end=if mid+width<n{mid+width}else{n}
+            let i=start
+            let j=mid
+            for k in start..end{
+                if j>=end || (i<mid && priority(b.orders[src[i]],b.orders[src[j]])){
+                    dst[k]=src[i]
+                    i+=1
+                }else{
+                    dst[k]=src[j]
+                    j+=1
+                }
+            }
+            start=end
+        }
+        for k in 0..n{src[k]=dst[k]}
+        width*=2
+    }
+    src
+}
+// FOK preflight subtracts available quantities, avoiding overflow of sum.
+priv fn enough(b:Book,q:Request)->bool{
+    let remaining=q.quantity
+    for r in b.orders{
+        if crossed(q,r){
+            if r.remaining>=remaining{return true}
+            remaining-=r.remaining
+        }
+    }
+    false
+}
+pub fn Book.submit(mut b:Book,q:Request)->Result<Execution,BookError>{
+    if q.id==0 || q.quantity==0 || (q.kind is .Limit && q.price==0) || (q.kind is .Market && (q.price!=0 || q.tif is .GTC)){return .Err(.InvalidOrder)}
+    for id in b.ids{if id==q.id{return .Err(.DuplicateId)}}
+    if b.ids.len()>=b.limit{return .Err(.Capacity)}
+    if b.next>18446744073709551615u64-(b.orders.len()+2){return .Err(.Overflow)}
+    let fills=Vec.new<Fill>()
+    if q.tif is .FOK && !enough(b,q){
+        // Accepted-but-expired ID is retained; no liquidity or sequence changes.
+        b.ids.push(q.id)
+        return .Ok(Execution{fills,filled:0,resting:0,cancelled:q.quantity})
+    }
+    b.ids.push(q.id)
+    let remaining=q.quantity
+    let candidates=Vec.new<u64>()
+    for i in 0..b.orders.len(){if crossed(q,b.orders[i]){candidates.push(i)}}
+    for i in sorted(b,candidates){
+        if remaining==0{break}
+        let r=b.orders[i]
+        let size=if r.remaining<remaining{r.remaining}else{remaining}
+        remaining-=size
+        b.orders[i]=Resting{remaining:r.remaining-size,..r}
+        fills.push(Fill{maker:r.id,taker:q.id,price:r.price,quantity:size,sequence:b.next})
+        b.next+=1
+    }
+    let rest:u64=0
+    if remaining>0 && q.kind is .Limit && q.tif is .GTC{
+        b.orders.push(Resting{id:q.id,side:q.side,price:q.price,remaining,sequence:b.next})
+        b.next+=1
+        rest=remaining
+    }
+    .Ok(Execution{fills,filled:q.quantity-remaining,resting:rest,cancelled:remaining-rest})
+}
+pub fn Book.cancel(mut b:Book,id:u64)->Result<u64,BookError>{
+    for i in 0..b.orders.len(){
+        let r=b.orders[i]
+        if r.id==id && r.remaining>0{
+            b.orders[i]=Resting{remaining:0,..r}
+            return .Ok(r.remaining)
+        }
+    }
+    .Err(.UnknownOrder)
+}
+// Reduce remaining quantity only, while retaining price-time priority.
+pub fn Book.reduce(mut b:Book,id:u64,quantity:u64)->Result<u64,BookError>{
+    for i in 0..b.orders.len(){
+        let r=b.orders[i]
+        if r.id==id && r.remaining>0{
+            if quantity>=r.remaining{return .Err(.InvalidAmend)}
+            b.orders[i]=Resting{remaining:quantity,..r}
+            return .Ok(r.remaining-quantity)
+        }
+    }
+    .Err(.UnknownOrder)
+}
+pub fn Book.order(b:Book,id:u64)->Option<Resting>{
+    for r in b.orders{if r.id==id && r.remaining>0{return .Some(r)}}
+    .None
+}
+pub fn Book.best(b:Book,side:Side)->Option<Resting>{
+    let found:Option<Resting>=.None
+    for r in b.orders{
+        if r.remaining>0 && !opposite(side,r.side){
+            match found{.Some(v)=>{if priority(r,v){found=.Some(r)}},.None=>{found=.Some(r)}}
+        }
+    }
+    found
+}
+pub fn Book.active(b:Book)->Vec<Resting>{
+    let a=Vec.new<Resting>()
+    for r in b.orders{if r.remaining>0{a.push(r)}}
+    a
+}
+// Sort active indices once then aggregate contiguous equal prices.
+pub fn Book.levels(b:Book,side:Side)->Result<Vec<Level>,BookError>{
+    let candidates=Vec.new<u64>()
+    for i in 0..b.orders.len(){
+        let r=b.orders[i]
+        if r.remaining>0 && !opposite(side,r.side){candidates.push(i)}
+    }
+    let out=Vec.new<Level>()
+    for i in sorted(b,candidates){
+        let r=b.orders[i]
+        let n=out.len()
+        if n>0 && out[n-1].price==r.price{
+            let x=out[n-1]
+            if x.quantity>18446744073709551615u64-r.remaining{return .Err(.Overflow)}
+            out[n-1]=Level{price:x.price,quantity:x.quantity+r.remaining,orders:x.orders+1}
+        }else{out.push(Level{price:r.price,quantity:r.remaining,orders:1})}
+    }
+    .Ok(out)
+}
+

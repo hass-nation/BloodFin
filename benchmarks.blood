@@ -536,3 +536,212 @@ pub fn bench_flat_vol_fit(mut b:std.perf.Bencher)->u64{
     }
     checksum
 }
+
+pub fn bench_risk_budget(mut b:std.perf.Bencher)->u64{
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(3,3,[0.04f64,0.01,-0.005,0.01,0.09,0.02,-0.005,0.02,0.16])else{return 0}
+    let checksum:u64=0
+    while b.step(){
+        let cfg=bloodfin.allocation.RiskBudgetConfig{tolerance:1e-8,max_sweeps:1000}
+        if bloodfin.allocation.risk_budget(c,[1.0f64.black_box(),2.0,3.0],cfg) is .Ok(v){checksum=checksum.wrapping_add(v.weights[0].to_bits().black_box())}
+    }
+    checksum
+}
+pub fn bench_covariance_condition(mut b:std.perf.Bencher)->u64{
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(3,3,[0.04f64,0.01,-0.005,0.01,0.09,0.02,-0.005,0.02,0.16])else{return 0}
+    let checksum:u64=0
+    while b.step(){if bloodfin.allocation.condition_covariance(c,0.2f64.black_box(),0.001) is .Ok(v){if v.get(1,1) is .Ok(x){checksum=checksum.wrapping_add(x.to_bits().black_box())}}}
+    checksum
+}
+
+pub fn bench_robust_mean_variance(mut b:std.perf.Bencher)->u64{
+    let .Ok(c)=bloodfin.linalg.Matrix.from_row_major(2,2,[0.04f64,0.0,0.0,0.09])else{return 0}
+    let checksum:u64=0
+    while b.step(){let cfg=bloodfin.robust.Config{risk_aversion:2.0,turnover_penalty:0.01f64.black_box(),tolerance:1e-8,max_iterations:1000}
+        if bloodfin.robust.mean_variance(c,[0.06f64,0.1],[0.01f64,0.02],[0.4f64,0.6],[0.0f64,0.0],[1.0f64,1.0],cfg) is .Ok(v){checksum=checksum.wrapping_add(v.objective.to_bits().black_box())}}
+    checksum
+}
+pub fn bench_tail_optimize(mut b:std.perf.Bencher)->u64{
+    let .Ok(s)=bloodfin.linalg.Matrix.from_row_major(3,2,[0.01f64,-0.03,0.02,-0.02,0.03,-0.01])else{return 0}
+    let checksum:u64=0
+    while b.step(){let cfg=bloodfin.robust.TailConfig{confidence:0.5f64.black_box(),return_reward:0.0,turnover_penalty:0.0,initial_step:10.0,tolerance:1e-8,max_iterations:100}
+        if bloodfin.robust.tail_optimize(s,[0.02f64,-0.02],[0.5f64,0.5],[0.0f64,0.0],[1.0f64,1.0],cfg) is .Ok(v){checksum=checksum.wrapping_add(v.objective.to_bits().black_box())}}
+    checksum
+}
+
+pub fn bench_pde_european(mut b:std.perf.Bencher)->u64{
+    let p=bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:0.2}
+    let checksum:u64=0
+    while b.step(){let c=bloodfin.pde.Config{spot_max:300.0,space_steps:100u64.black_box(),time_steps:50,scheme:.CrankNicolson,exercise:.European,sor_omega:1.2,sor_tolerance:1e-8,sor_max_iterations:200}
+        if bloodfin.pde.price(.Call,p,c) is .Ok(v){checksum=checksum.wrapping_add(v.value.to_bits().black_box())}}
+    checksum
+}
+pub fn bench_pde_american(mut b:std.perf.Bencher)->u64{
+    let p=bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:0.2}
+    let checksum:u64=0
+    while b.step(){let c=bloodfin.pde.Config{spot_max:300.0,space_steps:80u64.black_box(),time_steps:40,scheme:.Implicit,exercise:.American,sor_omega:1.2,sor_tolerance:1e-8,sor_max_iterations:200}
+        if bloodfin.pde.price(.Put,p,c) is .Ok(v){checksum=checksum.wrapping_add(v.value.to_bits().black_box())}}
+    checksum
+}
+
+pub fn bench_jump_mixture(mut b:std.perf.Bencher)->u64{
+    let p=bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:0.2}
+    let m=bloodfin.jumps.Model{intensity:0.7,log_mean:-0.1,log_sd:0.25}
+    let checksum:u64=0
+    while b.step(){if bloodfin.jumps.european_mixture(.Call,p,m,20u64.black_box()) is .Ok(v){checksum=checksum.wrapping_add(v.price.to_bits().black_box())}}
+    checksum
+}
+pub fn bench_jump_asian(mut b:std.perf.Bencher)->u64{
+    let p=bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:0.2}
+    let c=bloodfin.jumps.PathContract{option:p,side:.Call,payoff:.AsianArithmetic,barrier:120.0}
+    let m=bloodfin.jumps.Model{intensity:0.7,log_mean:-0.1,log_sd:0.25}
+    let checksum:u64=0
+    while b.step(){if bloodfin.jumps.simulate(c,m,bloodfin.jumps.Config{observations:128,steps:12,seed:347u64.black_box()}) is .Ok(v){checksum=checksum.wrapping_add(v.price.to_bits().black_box())}}
+    checksum
+}
+
+pub fn bench_markov_stationary(mut b:std.perf.Bencher)->u64{
+    let .Ok(c)=bloodfin.regimes.Chain.new(2,[0.8f64,0.2,0.3,0.7],1e-12)else{return 0}
+    let checksum:u64=0
+    while b.step(){if c.stationary([1.0f64,0.0],1e-8f64.black_box(),1000) is .Ok(r){checksum=checksum.wrapping_add(r.distribution[0].to_bits().black_box())}}
+    checksum
+}
+pub fn bench_gaussian_regimes(mut b:std.perf.Bencher)->u64{
+    let .Ok(c)=bloodfin.regimes.Chain.new(2,[0.8f64,0.2,0.3,0.7],1e-12)else{return 0}
+    let checksum:u64=0
+    while b.step(){if bloodfin.regimes.gaussian_filter(c,[0.5f64,0.5],[0.0f64,2.0],[1.0f64,1.0],[0.0f64.black_box(),2.0,1.0,0.5,1.4,2.1]) is .Ok(r){checksum=checksum.wrapping_add(r.log_likelihood.to_bits().black_box())}}
+    checksum
+}
+pub fn bench_ar_fit(mut b:std.perf.Bencher)->u64{
+    let y=Vec.new<f64>()
+    let x=1.0f64
+    for i in 0..20{y.push(x)
+        x=2.0+0.6*x}
+    let checksum:u64=0
+    while b.step(){if bloodfin.econometrics.fit_ar(y,1,1e-12f64.black_box()) is .Ok(r){checksum=checksum.wrapping_add(r.model.ar[0].to_bits().black_box())}}
+    checksum
+}
+pub fn bench_arma_forecast(mut b:std.perf.Bencher)->u64{
+    let m=bloodfin.econometrics.ARMA{intercept:1.0,ar:[0.5f64].to_vec(),ma:[0.25f64].to_vec()}
+    let checksum:u64=0
+    while b.step(){if bloodfin.econometrics.forecast(m,[2.0f64,3.0,4.0,3.0],12u64.black_box()) is .Ok(r){checksum=checksum.wrapping_add(r.mean[11].to_bits().black_box())}}
+    checksum
+}
+pub fn bench_value_iteration(mut b:std.perf.Bencher)->u64{
+    let .Ok(m)=bloodfin.economics.MDP.new(2,2,[1.0f64,2.0,3.0,4.0],[0.8f64,0.2,0.2,0.8,0.5,0.5,0.1,0.9],[true,true,true,true],0.9)else{return 0}
+    let checksum:u64=0
+    while b.step(){if m.value_iteration([0.0f64,0.0],1e-8f64.black_box(),1000) is .Ok(r){checksum=checksum.wrapping_add(r.values[0].to_bits().black_box())}}
+    checksum
+}
+pub fn bench_policy_iteration(mut b:std.perf.Bencher)->u64{
+    let .Ok(m)=bloodfin.economics.MDP.new(2,2,[1.0f64,2.0,3.0,4.0],[0.8f64,0.2,0.2,0.8,0.5,0.5,0.1,0.9],[true,true,true,true],0.9)else{return 0}
+    let checksum:u64=0
+    while b.step(){if m.policy_iteration([0u64.black_box(),0],1e-10,100) is .Ok(r){checksum=checksum.wrapping_add(r.values[0].to_bits().black_box())}}
+    checksum
+}
+pub fn bench_csv_parse(mut b:std.perf.Bencher)->u64{
+    let checksum:u64=0
+    while b.step(){if bloodfin.marketdata.from_csv(b"time,instrument,open,high,low,close,volume\n1,7,100,110,90,105,1000\n2,7,105,115,100,110,1200") is .Ok(r){checksum=checksum.wrapping_add(r[1].close.black_box())}}
+    checksum
+}
+pub fn bench_binary_roundtrip(mut b:std.perf.Bencher)->u64{
+    let bars=[bloodfin.marketdata.Bar{time:1,instrument:7,open:100,high:110,low:90,close:105,volume:1000},bloodfin.marketdata.Bar{time:2,instrument:7,open:105,high:115,low:100,close:110,volume:1200}]
+    let checksum:u64=0
+    while b.step(){if bloodfin.marketdata.encode_bars(bars) is .Ok(bytes){if bloodfin.marketdata.decode_bars(bytes) is .Ok(r){checksum=checksum.wrapping_add(r[1].volume.black_box())}}}
+    checksum
+}
+pub fn bench_book_sweep(mut b:std.perf.Bencher)->u64{
+    let checksum:u64=0
+    while b.step(){
+        if bloodfin.book.Book.new(128) is .Ok(book){
+            for i in 0..64{let _=book.submit(bloodfin.book.Request{id:i+1,side:.Sell,kind:.Limit,tif:.GTC,price:100+i%8,quantity:2})}
+            if book.submit(bloodfin.book.Request{id:65,side:.Buy,kind:.Market,tif:.IOC,price:0,quantity:100u64.black_box()}) is .Ok(r){checksum=checksum.wrapping_add(r.filled.black_box())}
+        }
+    }
+    checksum
+}
+pub fn bench_book_levels(mut b:std.perf.Bencher)->u64{
+    let .Ok(book)=bloodfin.book.Book.new(128)else{return 0}
+    for i in 0..64{let _=book.submit(bloodfin.book.Request{id:i+1,side:.Sell,kind:.Limit,tif:.GTC,price:100+i%8,quantity:2})}
+    let checksum:u64=0
+    while b.step(){if book.levels(.Sell) is .Ok(r){checksum=checksum.wrapping_add(r[0].quantity.black_box())}}
+    checksum
+}
+pub fn bench_book_replay(mut b:std.perf.Bencher)->u64{
+    let e=[bloodfin.replay.Event{timestamp:1,action:.Submit(bloodfin.book.Request{id:1,side:.Buy,kind:.Limit,tif:.GTC,price:100,quantity:10})},bloodfin.replay.Event{timestamp:2,action:.Submit(bloodfin.book.Request{id:2,side:.Sell,kind:.Limit,tif:.GTC,price:102,quantity:10})},bloodfin.replay.Event{timestamp:3,action:.Submit(bloodfin.book.Request{id:3,side:.Buy,kind:.Market,tif:.IOC,price:0,quantity:5})}]
+    let checksum:u64=0
+    while b.step(){if bloodfin.replay.run(e,10u64.black_box()) is .Ok(r){checksum=checksum.wrapping_add(r.total_volume.black_box())}}
+    checksum
+}
+priv fn sample_bars()->Vec<bloodfin.marketdata.Bar>{
+    let bars=Vec.new<bloodfin.marketdata.Bar>()
+    for i in 0..64{let price=100+i%9
+        bars.push(bloodfin.marketdata.Bar{time:i+1,instrument:1,open:price,high:price,low:price,close:price,volume:100})}
+    bars
+}
+pub fn bench_backtest_sma(mut b:std.perf.Bencher)->u64{
+    let bars=sample_bars()
+    let checksum:u64=0
+    while b.step(){if bloodfin.backtest.sma_targets(bars,3,8,5u64.black_box()) is .Ok(targets){
+        if bloodfin.backtest.run(bars,targets,bloodfin.backtest.Config{initial_cash:10000,fee:1,slippage_ticks:1,participation_bps:5000}) is .Ok(r){checksum=checksum.wrapping_add(r.ending_cash.black_box())}
+    }}
+    checksum
+}
+pub fn bench_fifo_ledger(mut b:std.perf.Bencher)->u64{
+    let checksum:u64=0
+    while b.step(){
+        let l=bloodfin.ledger.Ledger.new(100000)
+        for i in 0..32{let _=l.apply(bloodfin.ledger.Trade{instrument:1,side:.Buy,price:100+i,quantity:2,fee:1})}
+        let _=l.apply(bloodfin.ledger.Trade{instrument:1,side:.Sell,price:130,quantity:31u64.black_box(),fee:1})
+        if l.account([bloodfin.ledger.Mark{instrument:1,price:130}]) is .Ok(r){checksum=checksum.wrapping_add(r.equity.black_box())}
+    }
+    checksum
+}
+pub fn bench_displayed_sweep(mut b:std.perf.Bencher)->u64{
+    let levels=[bloodfin.book.Level{price:100,quantity:3,orders:1},bloodfin.book.Level{price:105,quantity:6,orders:2},bloodfin.book.Level{price:110,quantity:3,orders:1}]
+    let checksum:u64=0
+    while b.step(){if bloodfin.ledger.sweep(.Buy,levels,10,.Some(105),520u64.black_box(),5) is .Ok(r){checksum=checksum.wrapping_add(r.notional.black_box())}}
+    checksum
+}
+pub fn bench_walkforward(mut b:std.perf.Bencher)->u64{
+    let bars=sample_bars()
+    let candidates=[bloodfin.walkforward.Candidate{fast:2,slow:4,quantity:5},bloodfin.walkforward.Candidate{fast:3,slow:8,quantity:5}]
+    let cfg=bloodfin.walkforward.Config{train:16,test_size:8,expanding:false,max_folds:6,execution:bloodfin.backtest.Config{initial_cash:10000,fee:1,slippage_ticks:1,participation_bps:5000}}
+    let checksum:u64=0
+    while b.step(){if bloodfin.walkforward.run(bars,candidates,cfg) is .Ok(r){checksum=checksum.wrapping_add(r.compounded_independent_return.to_bits().black_box())}}
+    checksum
+}
+pub fn bench_chart_geometry(mut b:std.perf.Bencher)->u64{
+    let data=Vec.new<bloodfin.charts.Sample>()
+    for i in 0..1024{data.push(bloodfin.charts.Sample{x:i.to_f64(),y:(i%43).to_f64()})}
+    let checksum:u64=0
+    while b.step(){if bloodfin.charts.envelope(data,64u64.black_box()) is .Ok(r){
+        if bloodfin.charts.line(r,bloodfin.charts.Frame{width:640.0,height:260.0,padding:24.0},5) is .Ok(c){checksum=checksum.wrapping_add(c.points.len().black_box())}
+    }}
+    checksum
+}
+pub fn bench_pricing_workspace(mut b:std.perf.Bencher)->u64{
+    let p=bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:0.2}
+    let checksum:u64=0
+    while b.step(){if bloodfin.workspaces.pricing_view(.Call,p,[60.0f64,80.0,100.0,120.0,140.0],.None,5.0,1e-10) is .Ok(r){checksum=checksum.wrapping_add(r.prices[2].y.to_bits().black_box())}}
+    checksum
+}
+pub fn bench_risk_workspace(mut b:std.perf.Bencher)->u64{
+    let checksum:u64=0
+    while b.step(){if bloodfin.workspaces.risk_view([1.0f64,2.0,3.0,4.0],[100.0f64,120.0,90.0,130.0],0.625f64.black_box()) is .Ok(r){checksum=checksum.wrapping_add(r.tail.expected_shortfall.to_bits().black_box())}}
+    checksum
+}
+pub fn bench_backtest_inspector(mut b:std.perf.Bencher)->u64{
+    let bars=sample_bars()
+    let .Ok(targets)=bloodfin.backtest.sma_targets(bars,3,8,5)else{return 0}
+    let .Ok(r)=bloodfin.backtest.run(bars,targets,bloodfin.backtest.Config{initial_cash:10000,fee:1,slippage_ticks:1,participation_bps:5000})else{return 0}
+    let checksum:u64=0
+    while b.step(){if bloodfin.inspector.backtest_at(r,bloodfin.inspector.Cursor{index:31u64.black_box(),length:64,stride:1,playing:false}) is .Ok(v){checksum=checksum.wrapping_add(v.point.equity.black_box())}}
+    checksum
+}
+pub fn bench_deep_book_levels(mut b:std.perf.Bencher)->u64{
+    let .Ok(book)=bloodfin.book.Book.new(2050)else{return 0}
+    for i in 0..2048{let _=book.submit(bloodfin.book.Request{id:i+1,side:.Sell,kind:.Limit,tif:.GTC,price:100+(i*47)%1021,quantity:2})}
+    let checksum:u64=0
+    while b.step(){if book.levels(.Sell) is .Ok(r){checksum=checksum.wrapping_add(r.len().black_box())}}
+    checksum
+}

@@ -1,4 +1,4 @@
-# Numerical optimisation and adaptive integration - v0.9.0 development draft
+# Numerical optimisation and adaptive integration — v0.9.0 development draft
 
 Bounded scalar minimisation: golden-section search on finite lo<hi and finite positive absolute x tolerance, 1..1,000,000 iterations. Assumes a continuous unimodal objective, not a global optimizer for arbitrary functions. Evaluate endpoints and two interior golden-section points; when one side is discarded, reuse the other interior objective value. Report best sampled point/objective, final interval, evaluations/iterations and explicit Converged, IterationLimit or Stalled status. Equal minima can leave best sampled point outside the final interval; interval convergence describes localization under unimodality, not a mathematical global-optimality certificate. The objective must return a finite value at all evaluated points. An undefined or nonfinite evaluation is a typed error.
 

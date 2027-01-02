@@ -1,0 +1,73 @@
+namespace bloodfin.jumps
+priv fn jp()->bloodfin.pricing.European{bloodfin.pricing.European{spot:100.0,strike:100.0,years:1.0,rate:0.05,dividend:0.02,volatility:0.2}}
+priv fn jm()->Model{Model{intensity:0.7,log_mean:-0.1,log_sd:0.25}}
+priv fn jc()->PathContract{PathContract{option:jp(),side:.Call,payoff:.European,barrier:120.0}}
+test "zero intensity reduces to analytic Black Scholes"{
+    let .Ok(r)=european_mixture(.Call,jp(),Model{intensity:0.0,..jm()},20)else{assert false
+        return}
+    assert (r.price-(bloodfin.pricing.price(.Call,jp())??-1.0)).abs()<1e-12
+    assert r.tail_value_bound==0.0
+}
+test "jump mixture converges and satisfies put call parity"{
+    let .Ok(c)=european_mixture(.Call,jp(),jm(),30)else{assert false
+        return}
+    let .Ok(p)=european_mixture(.Put,jp(),jm(),30)else{assert false
+        return}
+    assert (c.price-p.price-100.0*(-0.02f64).exp()+100.0*(-0.05f64).exp()).abs()<1e-9
+    let .Ok(short)=european_mixture(.Call,jp(),jm(),2)else{assert false
+        return}
+    assert short.price<=c.price && c.price-short.price<=short.tail_value_bound+1e-10
+    assert c.omitted_probability<1e-10
+}
+test "discrete path payoffs explicitly include spot for extrema"{
+    let path=[100.0f64,120.0,80.0,110.0]
+    let .Ok(a)=path_value(PathContract{payoff:.AsianArithmetic,..jc()},path)else{assert false
+        return}
+    assert(a-(310.0/3.0-100.0)).abs()<1e-12
+    let .Ok(v)=path_value(PathContract{payoff:.FixedLookback,..jc()},path)else{assert false
+        return}
+    assert v==20.0
+    let .Ok(f)=path_value(PathContract{payoff:.FloatingLookback,..jc()},path)else{assert false
+        return}
+    assert f==30.0
+    let .Ok(b)=path_value(PathContract{payoff:.UpAndOut,..jc()},path)else{assert false
+        return}
+    assert b==0.0
+    let .Ok(g)=path_value(PathContract{payoff:.AsianGeometric,..jc()},path)else{assert false
+        return}
+    assert(g-((120.0f64*80.0*110.0).ln()/3.0).exp()+100.0).abs()<1e-10
+}
+test "poisson empirical mean and seed replay"{
+    let a=bloodfin.stochastic.Random.seed(99)
+    let b=bloodfin.stochastic.Random.seed(99)
+    let total=0.0
+    for i in 0..4000{
+        let .Ok(x)=poisson(mut a,2.5)else{assert false
+            return}
+        let .Ok(y)=poisson(mut b,2.5)else{assert false
+            return}
+        assert x==y
+        total=total+x.to_f64()
+    }
+    assert(total/4000.0-2.5).abs()<0.12
+}
+test "simulated European jump price agrees with conditional mixture"{
+    let .Ok(reference)=european_mixture(.Call,jp(),jm(),30)else{assert false
+        return}
+    let cfg=Config{observations:6000,steps:1,seed:347}
+    let .Ok(r)=simulate(jc(),jm(),cfg)else{assert false
+        return}
+    assert(r.price-reference.price).abs()<4.0*r.standard_error
+    assert(r.mean_jumps-0.7).abs()<0.05
+}
+test "deterministic path and barrier validation"{
+    let c=PathContract{option:bloodfin.pricing.European{years:0.0,..jp()},payoff:.DownAndOut,barrier:100.0,..jc()}
+    let .Ok(r)=simulate(c,jm(),Config{observations:2,steps:3,seed:1})else{assert false
+        return}
+    assert r.price==0.0 && r.standard_error==0.0
+    assert path_value(PathContract{barrier:-1.0,..c},[100.0]) is .Err(.InvalidContract)
+    assert path_value(jc(),[100.0,-2.0]) is .Err(.InvalidPath)
+    assert european_mixture(.Call,jp(),Model{intensity:-1.0,..jm()},20) is .Err(.InvalidModel)
+}
+
+

@@ -1,0 +1,148 @@
+namespace bloodfin.marketdata
+@derive(Copy)
+pub enum DataError{InvalidRecord,InvalidOrder,InvalidFormat,Overflow,Limit,Checksum}
+@derive(Copy)
+pub struct Bar{pub time:u64,pub instrument:u64,pub open:u64,pub high:u64,pub low:u64,pub close:u64,pub volume:u64}
+@derive(Copy)
+pub struct Quote{pub time:u64,pub instrument:u64,pub bid:u64,pub ask:u64,pub bid_size:u64,pub ask_size:u64}
+@derive(Copy)
+pub struct Trade{pub time:u64,pub instrument:u64,pub price:u64,pub size:u64}
+pub fn Bar.valid(b:Bar)->bool{b.instrument>0 && b.low>0 && b.low<=b.open && b.low<=b.close && b.high>=b.open && b.high>=b.close}
+pub fn Quote.valid(q:Quote)->bool{q.instrument>0 && q.bid>0 && q.ask>=q.bid && q.bid_size>0 && q.ask_size>0}
+pub fn Trade.valid(t:Trade)->bool{t.instrument>0 && t.price>0 && t.size>0}
+pub fn validate_bars(bars:[Bar])->Result<u64,DataError>{
+    if bars.len()>1000000{return .Err(.Limit)}
+    for i in 0..bars.len(){
+        if !bars[i].valid(){return .Err(.InvalidRecord)}
+        if i>0 && (bars[i].time<=bars[i-1].time || bars[i].instrument!=bars[0].instrument){return .Err(.InvalidOrder)}
+    }
+    .Ok(bars.len())
+}
+// Strict numeric schema, one instrument per file, bounded u64 parsing.
+priv fn number(d:[u8])->Result<u64,DataError>{
+    if d.len()==0 || d.len()>20{return .Err(.InvalidFormat)}
+    let x:u64=0
+    for c in d{
+        if c<48 || c>57{return .Err(.InvalidFormat)}
+        let v=(c-48).to_u64()
+        if x>(18446744073709551615u64-v)/10{return .Err(.Overflow)}
+        x=x*10+v
+    }
+    .Ok(x)
+}
+priv fn line(d:[u8])->Result<Bar,DataError>{
+    let a=Vec.new<u64>()
+    let start:u64=0
+    for i in 0..d.len(){
+        if d[i]==44{
+            if a.len()>=6{return .Err(.InvalidFormat)}
+            let n=match number(d[start..i]){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+            a.push(n)
+            start=i+1
+        }
+    }
+    let n=match number(d[start..d.len()]){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+    a.push(n)
+    if a.len()!=7{return .Err(.InvalidFormat)}
+    let b=Bar{time:a[0],instrument:a[1],open:a[2],high:a[3],low:a[4],close:a[5],volume:a[6]}
+    if !b.valid(){return .Err(.InvalidRecord)}
+    .Ok(b)
+}
+priv fn equal(a:[u8],b:[u8])->bool{
+    if a.len()!=b.len(){return false}
+    for i in 0..a.len(){if a[i]!=b[i]{return false}}
+    true
+}
+pub fn from_csv(d:[u8])->Result<Vec<Bar>,DataError>{
+    if d.len()>148000064{return .Err(.Limit)}
+    let at:u64=0
+    let h=std.bytes.next_line(d,mut at)
+    if !equal(d[..h],b"time,instrument,open,high,low,close,volume"){return .Err(.InvalidFormat)}
+    let out=Vec.new<Bar>()
+    while at<d.len(){
+        let start=at
+        let end=std.bytes.next_line(d,mut at)
+        let b=match line(d[start..end]){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+        if out.len()>=1000000{return .Err(.Limit)}
+        out.push(b)
+    }
+    if validate_bars(out) is .Err(e){return .Err(e)}
+    .Ok(out)
+}
+priv fn digits(mut out:Vec<u8>,v:u64){
+    let n=v
+    let a=Vec.new<u8>()
+    a.push((48+n%10).to_u8())
+    n=n/10
+    while n>0{a.push((48+n%10).to_u8())
+        n=n/10}
+    let i=a.len()
+    while i>0{i-=1
+        out.push(a[i])}
+}
+pub fn to_csv(bars:[Bar])->Result<Vec<u8>,DataError>{
+    if validate_bars(bars) is .Err(e){return .Err(e)}
+    let out=Vec.new<u8>()
+    out.push_bytes(b"time,instrument,open,high,low,close,volume\n")
+    for b in bars{
+        let a=[b.time,b.instrument,b.open,b.high,b.low,b.close,b.volume]
+        for i in 0..7{
+            if i>0{out.push(44)}
+            digits(mut out,a[i])
+        }
+        out.push(10)
+    }
+    .Ok(out)
+}
+priv fn hash(d:[u8])->u64{
+    let h=14695981039346656037u64
+    for x in d{h=(h^x.to_u64()).wrapping_mul(1099511628211u64)}
+    h
+}
+// BFBAR001: magic, little-endian u64 count, seven u64 fields per bar,
+// and trailing FNV-1a checksum of header + payload. Not authentication.
+pub fn encode_bars(bars:[Bar])->Result<Vec<u8>,DataError>{
+    if validate_bars(bars) is .Err(e){return .Err(e)}
+    let out=Vec.new<u8>()
+    out.push_bytes(b"BFBAR001")
+    out.push_u64_le(bars.len())
+    for b in bars{for v in [b.time,b.instrument,b.open,b.high,b.low,b.close,b.volume]{out.push_u64_le(v)}}
+    let h=hash(out)
+    out.push_u64_le(h)
+    .Ok(out)
+}
+pub fn decode_bars(d:[u8])->Result<Vec<Bar>,DataError>{
+    if d.len()<24 || !equal(d[..8],b"BFBAR001"){return .Err(.InvalidFormat)}
+    let mut_reader=std.bytes.Reader.new(d[8..d.len()])
+    let .Some(n)=mut_reader.u64_le()else{return .Err(.InvalidFormat)}
+    if n>1000000{return .Err(.Limit)}
+    if d.len()!=24+56*n{return .Err(.InvalidFormat)}
+    let end=d.len()-8
+    let tail=std.bytes.Reader.new(d[end..d.len()])
+    let .Some(expected)=tail.u64_le()else{return .Err(.InvalidFormat)}
+    if hash(d[..end])!=expected{return .Err(.Checksum)}
+    let out=Vec.new<Bar>()
+    for i in 0..n{
+        let .Some(t)=mut_reader.u64_le()else{return .Err(.InvalidFormat)}
+        let .Some(j)=mut_reader.u64_le()else{return .Err(.InvalidFormat)}
+        let .Some(o)=mut_reader.u64_le()else{return .Err(.InvalidFormat)}
+        let .Some(h)=mut_reader.u64_le()else{return .Err(.InvalidFormat)}
+        let .Some(l)=mut_reader.u64_le()else{return .Err(.InvalidFormat)}
+        let .Some(c)=mut_reader.u64_le()else{return .Err(.InvalidFormat)}
+        let .Some(v)=mut_reader.u64_le()else{return .Err(.InvalidFormat)}
+        out.push(Bar{time:t,instrument:j,open:o,high:h,low:l,close:c,volume:v})
+    }
+    if validate_bars(out) is .Err(e){return .Err(e)}
+    .Ok(out)
+}
+
+pub fn save_bars(path:str,bars:[Bar])->Result<u64,DataError> needs {std.sys.Fs} fails {std.sys.IoError}{
+    let bytes=match encode_bars(bars){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+    std.sys.Fs.write_atomic(path,bytes)?
+    .Ok(bars.len())
+}
+pub fn load_bars(path:str)->Result<Vec<Bar>,DataError> needs {std.sys.Fs} fails {std.sys.IoError}{
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,56000024)?
+    decode_bars(bytes.view_of())
+}
+

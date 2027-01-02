@@ -1,4 +1,4 @@
-# Bonds and fixed-income analytics - v0.11.0 development draft
+# Bonds and fixed-income analytics — v0.11.0 development draft
 
 Fixed-rate noncallable bullet bond. Face strictly positive, coupon rate nonnegative finite, frequency a positive divisor of 12, issue strictly before maturity. Build coupon periods from the original date module and explicit stub/EOM/business-day conventions. Coupon amount = face * annual coupon * period year fraction; this is an explicit accrual-based coupon policy, not a blanket assumption that all market bonds use that rule. Principal repaid on final scheduled payment. Prices are currency amounts per supplied face, not percentages of face. No amortization, floating coupons, ex-coupon conventions, embedded options, credit/recovery cashflows, settlement lag, or rounding to currency minor units.
 

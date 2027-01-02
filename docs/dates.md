@@ -1,4 +1,4 @@
-# Financial dates, conventions and schedules - v0.10.0 development draft
+# Financial dates, conventions and schedules — v0.10.0 development draft
 
 Proleptic Gregorian dates over years 1..9999 with private validated year/month/day. Zero-based ordinal is 365(y-1)+floor((y-1)/4)-floor((y-1)/100)+floor((y-1)/400) plus preceding month lengths and day-1. Gregorian leap rule: divisible by 4 except centuries not divisible by 400. Ordinal conversion binary-searches year and subtracts month lengths. Weekday uses ordinal mod 7 with Monday=0. Checked signed day/month offsets prevent integer overflow. Month shifts are anchored to original day, clamp when missing, optionally preserve end-of-month.
 

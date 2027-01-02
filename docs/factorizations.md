@@ -1,4 +1,4 @@
-# Matrix factorisations and linear solvers - v0.6.0 development draft
+# Matrix factorisations and linear solvers — v0.6.0 development draft
 
 Original implementations use the private checked Matrix representation, Blood standard floating-point primitives and the original compensated Sum helper. No external solver or source donor.
 

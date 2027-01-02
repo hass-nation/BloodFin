@@ -126,7 +126,7 @@ pub fn CIR.zero_price(p:CIR,r:f64,t:f64)->Result<f64,ModelError>{
     let q=(diff/(2.0*gamma))*u
     let den=1.0-q
     let b=(u/gamma)/den
-    // log(A) = (2*k*theta/sigma�)*[-(gamma-k)*t/2 - log(1-q)].
+    // log(A) = (2*k*theta/sigma²)*[-(gamma-k)*t/2 - log(1-q)].
     let loga=(2.0*p.speed*p.level/sigma2)*(-0.5*diff*t-(-q).log1p())
     let v=(loga-b*r).exp()
     if !v.is_finite() || v<=0.0 || v>1.0+1e-12{return .Err(.NonFinite)}

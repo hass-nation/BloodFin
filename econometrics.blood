@@ -1,0 +1,169 @@
+namespace bloodfin.econometrics
+@derive(Copy)
+pub enum EconError{InvalidInput,InvalidOrder,NonFinite,RegressionFailure,Limit}
+pub struct ARMA{pub intercept:f64,pub ar:Vec<f64>,pub ma:Vec<f64>}
+pub struct Evaluation{pub residuals:Vec<f64>,pub rss:f64,pub observations:u64,pub innovation_variance:f64,pub aic:Option<f64>,pub bic:Option<f64>}
+pub struct FitReport{pub model:ARMA,pub evaluation:Evaluation,pub iterations:u64,pub converged:bool,pub final_step:f64}
+@derive(Copy)
+pub struct FitConfig{pub tolerance:f64,pub max_iterations:u64,pub initial_step:f64}
+pub struct Forecast{pub mean:Vec<f64>,pub standard_error:Vec<f64>}
+priv fn finite(xs:[f64])->bool{for x in xs{if !x.is_finite(){return false}}
+    true}
+priv fn valid_model(m:ARMA)->bool{m.intercept.is_finite() && m.ar.len()<=32 && m.ma.len()<=32 && finite(m.ar) && finite(m.ma)}
+priv fn burn(m:ARMA)->u64{if m.ar.len()>m.ma.len(){m.ar.len()}else{m.ma.len()}}
+pub fn conditional_residuals(m:ARMA,y:[f64])->Result<Evaluation,EconError>{
+    if !valid_model(m) || !finite(y){return .Err(.InvalidInput)}
+    let b=burn(m)
+    if y.len()<=b || y.len()>1000000{return .Err(.InvalidOrder)}
+    let e=Vec.filled<f64>(y.len(),0.0)
+    let rss=bloodfin.numerics.Sum.new()
+    for t in b..y.len(){
+        let pred=m.intercept
+        for j in 0..m.ar.len(){pred=pred+m.ar[j]*y[t-j-1]}
+        for j in 0..m.ma.len(){pred=pred+m.ma[j]*e[t-j-1]}
+        let v=y[t]-pred
+        if !v.is_finite() || !rss.add(v*v){return .Err(.NonFinite)}
+        e[t]=v
+    }
+    let .Ok(ss)=rss.value()else{return .Err(.NonFinite)}
+    let n=y.len()-b
+    let v=ss/n.to_f64()
+    let k=(m.ar.len()+m.ma.len()+2).to_f64()
+    let aic:Option<f64>=.None
+    let bic:Option<f64>=.None
+    if v>0.0{
+        let neg2=n.to_f64()*(1.8378770664093453+1.0+v.ln())
+        let a=neg2+2.0*k
+        let z=neg2+n.to_f64().ln()*k
+        if a.is_finite() && z.is_finite(){aic=.Some(a)
+            bic=.Some(z)}
+    }
+    .Ok(Evaluation{residuals:e,rss:ss,observations:n,innovation_variance:v,aic,bic})
+}
+pub fn fit_ar(y:[f64],order:u64,tol:f64)->Result<FitReport,EconError>{
+    if order==0 || order>32 || y.len()<=2*order+1 || y.len()>1000000{return .Err(.InvalidOrder)}
+    if !finite(y) || !tol.is_finite() || tol<=0.0{return .Err(.InvalidInput)}
+    let n=y.len()-order
+    if n*order>4000000{return .Err(.Limit)}
+    let x=Vec.new<f64>()
+    let z=Vec.new<f64>()
+    for t in order..y.len(){
+        z.push(y[t])
+        for j in 0..order{x.push(y[t-j-1])}
+    }
+    let .Ok(mat)=bloodfin.linalg.Matrix.from_row_major(n,order,x)else{return .Err(.NonFinite)}
+    let .Ok(f)=bloodfin.regression.fit_ols(mat,z,true,tol)else{return .Err(.RegressionFailure)}
+    let beta=f.coefficients()
+    let phi=Vec.new<f64>()
+    for j in 1..beta.len(){phi.push(beta[j])}
+    let m=ARMA{intercept:beta[0],ar:phi,ma:Vec.new<f64>()}
+    let .Ok(e)=conditional_residuals(m,y)else{return .Err(.NonFinite)}
+    .Ok(FitReport{model:m,evaluation:e,iterations:1,converged:true,final_step:0.0})
+}
+priv fn stable_sum(x:[f64])->bool{
+    let v=0.0
+    for a in x{v=v+a.abs()}
+    v<0.999
+}
+// Conservative sufficient stationarity/invertibility region (L1 coefficient
+// sums < 0.999). Deterministic coordinate pattern search for conditional RSS.
+pub fn fit_arma(y:[f64],p:u64,q:u64,c:FitConfig)->Result<FitReport,EconError>{
+    if p>8 || q>8 || p+q==0 || y.len()<2*(p+q+1)+1 || y.len()>100000{return .Err(.InvalidOrder)}
+    if !finite(y) || !c.tolerance.is_finite() || c.tolerance<=0.0 || !c.initial_step.is_finite() || c.initial_step<=0.0 ||
+        c.max_iterations==0 || c.max_iterations>10000 || c.max_iterations*y.len()*(p+q+1)>100000000{return .Err(.InvalidInput)}
+    let s=bloodfin.stats.RunningMoments.new()
+    for v in y{if s.push(v) is .Err(_){return .Err(.NonFinite)}}
+    let .Ok(mom)=s.summary()else{return .Err(.NonFinite)}
+    let scale=mom.population_variance.sqrt().max(1e-8)
+    let m=ARMA{intercept:mom.mean,ar:Vec.filled<f64>(p,0.0),ma:Vec.filled<f64>(q,0.0)}
+    let .Ok(ev)=conditional_residuals(m,y)else{return .Err(.NonFinite)}
+    let score=ev.rss
+    let h=c.initial_step
+    let iterations:u64=0
+    for it in 0..c.max_iterations{
+        let improved=false
+        for j in 0..p+q+1{
+            let base=if j==0{m.intercept}else if j<=p{m.ar[j-1]}else{m.ma[j-p-1]}
+            let step=if j==0{h*scale}else{h}
+            let best=base
+            for sign in [-1.0f64,1.0]{
+                let v=base+sign*step
+                if j==0{m.intercept=v}else if j<=p{m.ar[j-1]=v}else{m.ma[j-p-1]=v}
+                if stable_sum(m.ar) && stable_sum(m.ma){
+                    if conditional_residuals(m,y) is .Ok(e){
+                        if e.rss<score{score=e.rss
+                            best=v
+                            improved=true}
+                    }
+                }
+            }
+            if j==0{m.intercept=best}else if j<=p{m.ar[j-1]=best}else{m.ma[j-p-1]=best}
+        }
+        iterations=it+1
+        if !improved{h=h*0.5}
+        if h<=c.tolerance{break}
+    }
+    let .Ok(e)=conditional_residuals(m,y)else{return .Err(.NonFinite)}
+    .Ok(FitReport{model:m,evaluation:e,iterations,converged:h<=c.tolerance,final_step:h})
+}
+// Conditional forecast assumes future innovations zero. Psi recursion
+// supplies forecast-error variance under iid innovation assumptions.
+pub fn forecast(m:ARMA,y:[f64],horizon:u64)->Result<Forecast,EconError>{
+    if horizon==0 || horizon>10000{return .Err(.InvalidInput)}
+    let .Ok(e)=conditional_residuals(m,y)else{return .Err(.InvalidInput)}
+    let all=y.to_vec()
+    let errors=e.residuals
+    let mean=Vec.new<f64>()
+    let var=Vec.new<f64>()
+    let psi=Vec.new<f64>()
+    let total=bloodfin.numerics.Sum.new()
+    for h in 0..horizon{
+        let t=all.len()
+        let pred=m.intercept
+        for j in 0..m.ar.len(){pred=pred+m.ar[j]*all[t-j-1]}
+        for j in 0..m.ma.len(){pred=pred+m.ma[j]*errors[t-j-1]}
+        if !pred.is_finite(){return .Err(.NonFinite)}
+        all.push(pred)
+        errors.push(0.0)
+        mean.push(pred)
+        let z=if h==0{1.0}else if h<=m.ma.len(){m.ma[h-1]}else{0.0}
+        if h>0{
+            for j in 1..=m.ar.len(){if j<=h{z=z+m.ar[j-1]*psi[h-j]}}
+        }
+        if !z.is_finite() || !total.add(z*z){return .Err(.NonFinite)}
+        psi.push(z)
+        let .Ok(ss)=total.value()else{return .Err(.NonFinite)}
+        let se=(ss*e.innovation_variance).sqrt()
+        if !se.is_finite(){return .Err(.NonFinite)}
+        var.push(se)
+    }
+    .Ok(Forecast{mean,standard_error:var})
+}
+pub fn acf(y:[f64],max_lag:u64)->Result<Vec<f64>,EconError>{
+    if y.len()<2 || max_lag>=y.len() || max_lag>10000 || y.len()>(100000000/(max_lag+1)) || !finite(y){return .Err(.InvalidInput)}
+    let m=bloodfin.stats.RunningMoments.new()
+    for x in y{if m.push(x) is .Err(_){return .Err(.NonFinite)}}
+    let .Ok(s)=m.summary()else{return .Err(.NonFinite)}
+    if s.population_variance<=0.0{return .Err(.InvalidInput)}
+    let scale=s.population_variance.sqrt()
+    let out=Vec.new<f64>()
+    out.push(1.0)
+    for k in 1..=max_lag{
+        let sum=bloodfin.numerics.Sum.new()
+        for t in k..y.len(){if !sum.add(((y[t]-s.mean)/scale)*((y[t-k]-s.mean)/scale)){return .Err(.NonFinite)}}
+        let .Ok(v)=sum.value()else{return .Err(.NonFinite)}
+        out.push(v/y.len().to_f64())
+    }
+    .Ok(out)
+}
+pub fn ljung_box(y:[f64],lags:u64)->Result<f64,EconError>{
+    if lags==0{return .Err(.InvalidOrder)}
+    let .Ok(r)=acf(y,lags)else{return .Err(.InvalidInput)}
+    let s=bloodfin.numerics.Sum.new()
+    let n=y.len().to_f64()
+    for k in 1..=lags{if !s.add(r[k]*r[k]/(n-k.to_f64())){return .Err(.NonFinite)}}
+    let .Ok(v)=s.value()else{return .Err(.NonFinite)}
+    let q=n*(n+2.0)*v
+    if !q.is_finite(){return .Err(.NonFinite)}
+    .Ok(q)
+}

@@ -1,0 +1,63 @@
+namespace bloodfin.marketdata
+priv fn bar(t:u64)->Bar{Bar{time:t,instrument:7,open:100,high:110,low:95,close:105,volume:42}}
+test "CSV strict schema roundtrip and CRLF input"{
+    let .Ok(b)=from_csv(b"time,instrument,open,high,low,close,volume\r\n100,7,100,110,95,105,42\r\n101,7,100,110,95,105,42\r\n")else{assert false
+        return}
+    assert b.len()==2 && b[0].time==100 && b[1].close==105
+    let .Ok(d)=to_csv(b)else{assert false
+        return}
+    let .Ok(c)=from_csv(d)else{assert false
+        return}
+    assert c.len()==2 && c[1].time==101 && c[0].volume==42
+}
+test "binary codec layout exact and roundtrip"{
+    let .Ok(x)=encode_bars([bar(100),bar(101)])else{assert false
+        return}
+    assert x.len()==136 && x[8]==2
+    let .Ok(b)=decode_bars(x)else{assert false
+        return}
+    assert b.len()==2 && b[0].time==100 && b[1].volume==42
+}
+test "checksum mutation and truncation refusal"{
+    let .Ok(x)=encode_bars([bar(100)])else{assert false
+        return}
+    x[16]=x[16]^1
+    assert decode_bars(x) is .Err(.Checksum)
+    assert decode_bars(x[..x.len()-1]) is .Err(.InvalidFormat)
+}
+test "prices, chronology and instrument consistency validated"{
+    assert validate_bars([bar(100),bar(100)]) is .Err(.InvalidOrder)
+    assert validate_bars([bar(100),Bar{instrument:8,..bar(101)}]) is .Err(.InvalidOrder)
+    assert validate_bars([Bar{high:99,..bar(100)}]) is .Err(.InvalidRecord)
+    assert !Quote{time:1,instrument:7,bid:110,ask:100,bid_size:1,ask_size:1}.valid()
+    assert Trade{time:1,instrument:7,price:105,size:1}.valid()
+}
+test "malformed numeric CSV and overflow refused"{
+    assert from_csv(b"garbage") is .Err(.InvalidFormat)
+    assert from_csv(b"time,instrument,open,high,low,close,volume\n1,7,100,110,95,105,18446744073709551616") is .Err(.Overflow)
+    assert from_csv(b"time,instrument,open,high,low,close,volume\n1,7,100,110,95,105,42,9") is .Err(.InvalidFormat)
+}
+test "max integer exact roundtrip and empty series"{
+    let .Ok(c)=to_csv([Bar{time:18446744073709551615u64,volume:18446744073709551615u64,..bar(1)}])else{assert false
+        return}
+    let .Ok(r)=from_csv(c)else{assert false
+        return}
+    assert r[0].time==18446744073709551615u64 && r[0].volume==18446744073709551615u64
+    let .Ok(b)=encode_bars([])else{assert false
+        return}
+    let .Ok(x)=decode_bars(b)else{assert false
+        return}
+    assert x.len()==0
+}
+@tag("native-only")
+test "filesystem adapter roundtrip using Blood in-memory filesystem"{
+    provide { std.sys.MemFs() }{
+        let .Ok(n)=save_bars("/bars.bin",[bar(100),bar(102)])? else{assert false
+            return}
+        assert n==2
+        let .Ok(b)=load_bars("/bars.bin")? else{assert false
+            return}
+        assert b.len()==2 && b[1].time==102
+    }
+}
+

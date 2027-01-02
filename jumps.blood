@@ -1,0 +1,160 @@
+namespace bloodfin.jumps
+@derive(Copy)
+pub enum JumpError{InvalidContract,InvalidModel,InvalidConfig,InvalidPath,NonFinite,TermLimit}
+@derive(Copy)
+pub struct Model{pub intensity:f64,pub log_mean:f64,pub log_sd:f64}
+@derive(Copy)
+pub struct MixtureReport{pub price:f64,pub omitted_probability:f64,pub tail_value_bound:f64,pub terms:u64}
+@derive(Copy)
+pub enum PathPayoff{European,AsianArithmetic,AsianGeometric,FixedLookback,FloatingLookback,UpAndOut,DownAndOut}
+@derive(Copy)
+pub struct PathContract{pub option:bloodfin.pricing.European,pub side:bloodfin.pricing.Side,pub payoff:PathPayoff,pub barrier:f64}
+@derive(Copy)
+pub struct Config{pub observations:u64,pub steps:u64,pub seed:u64}
+@derive(Copy)
+pub struct Report{pub price:f64,pub standard_error:f64,pub ci_low:f64,pub ci_high:f64,pub observations:u64,pub mean_jumps:f64}
+priv fn valid(p:bloodfin.pricing.European)->bool{
+    p.spot.is_finite() && p.spot>0.0 && p.strike.is_finite() && p.strike>0.0 &&
+    p.years.is_finite() && p.years>=0.0 && p.rate.is_finite() && p.dividend.is_finite() &&
+    p.volatility.is_finite() && p.volatility>=0.0
+}
+priv fn correction(m:Model)->Option<f64>{
+    if !m.intensity.is_finite() || m.intensity<0.0 || !m.log_mean.is_finite() ||
+        !m.log_sd.is_finite() || m.log_sd<0.0{return .None}
+    let k=(m.log_mean+0.5*m.log_sd*m.log_sd).expm1()
+    if !k.is_finite(){return .None}
+    .Some(k)
+}
+priv fn intrinsic(side:bloodfin.pricing.Side,s:f64,k:f64)->f64{
+    match side{.Call=>(s-k).max(0.0),.Put=>(k-s).max(0.0)}
+}
+// Poisson sampling by exponential interarrival times for a bounded rate-time.
+pub fn poisson(mut rng:bloodfin.stochastic.Random,mean:f64)->Result<u64,JumpError>{
+    if !mean.is_finite() || mean<0.0 || mean>30.0{return .Err(.InvalidModel)}
+    if mean==0.0{return .Ok(0)}
+    let t=0.0
+    for n in 0..10000{
+        t=t-rng.uniform_open().ln()
+        if t>mean{return .Ok(n)}
+    }
+    .Err(.TermLimit)
+}
+// Conditional lognormal mixture with separate probability and discounted
+// first-moment tails; price is the sum of nonnegative terms, not renormalized.
+pub fn european_mixture(side:bloodfin.pricing.Side,p:bloodfin.pricing.European,m:Model,max_terms:u64)->Result<MixtureReport,JumpError>{
+    if !valid(p){return .Err(.InvalidContract)}
+    let .Some(k)=correction(m)else{return .Err(.InvalidModel)}
+    if max_terms==0 || max_terms>10000{return .Err(.InvalidConfig)}
+    let a=m.intensity*p.years
+    let b=a*(1.0+k)
+    if !a.is_finite() || !b.is_finite() || a>30.0 || b>30.0{return .Err(.InvalidModel)}
+    if p.years==0.0 || a==0.0{
+        let .Some(v)=bloodfin.pricing.price(side,p)else{return .Err(.NonFinite)}
+        return .Ok(MixtureReport{price:v,omitted_probability:0.0,tail_value_bound:0.0,terms:1})
+    }
+    let mass=(-a).exp()
+    let tilted=(-b).exp()
+    let cm=bloodfin.numerics.Sum.new()
+    let ct=bloodfin.numerics.Sum.new()
+    let total=bloodfin.numerics.Sum.new()
+    for n in 0..max_terms{
+        if mass>0.0{
+            let shift=-a*k+n.to_f64()*(m.log_mean+0.5*m.log_sd*m.log_sd)
+            let q=bloodfin.pricing.European{spot:p.spot*shift.exp(),volatility:(p.volatility*p.volatility+n.to_f64()*m.log_sd*m.log_sd/p.years).sqrt(),..p}
+            let .Some(v)=bloodfin.pricing.price(side,q)else{return .Err(.NonFinite)}
+            if !total.add(mass*v){return .Err(.NonFinite)}
+        }
+        if !cm.add(mass) || !ct.add(tilted){return .Err(.NonFinite)}
+        let nn=(n+1).to_f64()
+        mass=mass*a/nn
+        tilted=tilted*b/nn
+    }
+    let .Ok(prob)=cm.value()else{return .Err(.NonFinite)}
+    let .Ok(tprob)=ct.value()else{return .Err(.NonFinite)}
+    let .Ok(v)=total.value()else{return .Err(.NonFinite)}
+    // Roundoff padding: a conservative numerical diagnostic, not interval arithmetic.
+    let omitted=(1.0-prob+1e-14).max(0.0).min(1.0)
+    let tail=match side{.Call=>p.spot*(-p.dividend*p.years).exp()*(1.0-tprob+1e-14).max(0.0).min(1.0),.Put=>p.strike*(-p.rate*p.years).exp()*omitted}
+    if !tail.is_finite(){return .Err(.NonFinite)}
+    .Ok(MixtureReport{price:v,omitted_probability:omitted,tail_value_bound:tail,terms:max_terms})
+}
+priv fn valid_path(c:PathContract)->bool{
+    valid(c.option) && (!((c.payoff is .UpAndOut)||(c.payoff is .DownAndOut)) || (c.barrier.is_finite() && c.barrier>0.0))
+}
+// Path observations exclude S0 for averages and include S0 for extrema/barriers.
+pub fn path_value(c:PathContract,path:[f64])->Result<f64,JumpError>{
+    if !valid_path(c){return .Err(.InvalidContract)}
+    if path.len()==0{return .Err(.InvalidPath)}
+    let high=path[0]
+    let low=path[0]
+    let ar=bloodfin.numerics.Sum.new()
+    let lg=bloodfin.numerics.Sum.new()
+    for i in 0..path.len(){
+        let s=path[i]
+        if !s.is_finite() || s<=0.0{return .Err(.InvalidPath)}
+        high=high.max(s)
+        low=low.min(s)
+        if i>0 || path.len()==1{
+            if !ar.add(s) || !lg.add(s.ln()){return .Err(.NonFinite)}
+        }
+    }
+    let n=if path.len()==1{1}else{path.len()-1}
+    let .Ok(a)=ar.value()else{return .Err(.NonFinite)}
+    let .Ok(g)=lg.value()else{return .Err(.NonFinite)}
+    let end=path[path.len()-1]
+    let k=c.option.strike
+    let v=match c.payoff{
+        .European=>intrinsic(c.side,end,k),
+        .AsianArithmetic=>intrinsic(c.side,a/n.to_f64(),k),
+        .AsianGeometric=>intrinsic(c.side,(g/n.to_f64()).exp(),k),
+        .FixedLookback=>match c.side{.Call=>(high-k).max(0.0),.Put=>(k-low).max(0.0)},
+        .FloatingLookback=>match c.side{.Call=>end-low,.Put=>high-end},
+        .UpAndOut=>if high>=c.barrier{0.0}else{intrinsic(c.side,end,k)},
+        .DownAndOut=>if low<=c.barrier{0.0}else{intrinsic(c.side,end,k)}
+    }
+    if !v.is_finite(){return .Err(.NonFinite)}
+    .Ok(v)
+}
+pub fn simulate(c:PathContract,m:Model,cfg:Config)->Result<Report,JumpError>{
+    if !valid_path(c){return .Err(.InvalidContract)}
+    let .Some(k)=correction(m)else{return .Err(.InvalidModel)}
+    if cfg.observations<2 || cfg.observations>1000000 || cfg.steps==0 || cfg.steps>10000 ||
+        cfg.observations*cfg.steps>10000000{return .Err(.InvalidConfig)}
+    let p=c.option
+    let dt=p.years/cfg.steps.to_f64()
+    let a=m.intensity*dt
+    if !a.is_finite() || a>30.0{return .Err(.InvalidModel)}
+    let drift=(p.rate-p.dividend-m.intensity*k-0.5*p.volatility*p.volatility)*dt
+    let diffusion=p.volatility*dt.sqrt()
+    let disc=(-p.rate*p.years).exp()
+    if !drift.is_finite() || !diffusion.is_finite() || !disc.is_finite() || disc<=0.0{return .Err(.NonFinite)}
+    let rng=bloodfin.stochastic.Random.seed(cfg.seed)
+    let stats=bloodfin.stats.RunningMoments.new()
+    let jumps=bloodfin.stats.RunningMoments.new()
+    for i in 0..cfg.observations{
+        let path=Vec.new<f64>()
+        path.push(p.spot)
+        let s=p.spot.ln()
+        let count:u64=0
+        for j in 0..cfg.steps{
+            let .Ok(n)=poisson(mut rng,a)else{return .Err(.TermLimit)}
+            count=count+n
+            s=s+drift+diffusion*rng.normal()+n.to_f64()*m.log_mean
+            if n>0{s=s+m.log_sd*n.to_f64().sqrt()*rng.normal()}
+            let pos=s.exp()
+            if !pos.is_finite() || pos<=0.0{return .Err(.NonFinite)}
+            path.push(pos)
+        }
+        let .Ok(v)=path_value(c,path)else{return .Err(.NonFinite)}
+        if stats.push(v*disc) is .Err(_) || jumps.push(count.to_f64()) is .Err(_){return .Err(.NonFinite)}
+    }
+    let .Ok(r)=stats.summary()else{return .Err(.NonFinite)}
+    let .Ok(j)=jumps.summary()else{return .Err(.NonFinite)}
+    let .Some(var)=r.sample_variance else{return .Err(.NonFinite)}
+    let se=(var/cfg.observations.to_f64()).sqrt()
+    let lo=r.mean-1.959963984540054*se
+    let hi=r.mean+1.959963984540054*se
+    if !lo.is_finite() || !hi.is_finite(){return .Err(.NonFinite)}
+    .Ok(Report{price:r.mean,standard_error:se,ci_low:lo,ci_high:hi,observations:cfg.observations,mean_jumps:j.mean})
+}
+

@@ -1,0 +1,43 @@
+namespace bloodfin.economics
+priv fn near(a:f64,b:f64,tol:f64)->bool{(a-b).abs()<tol}
+test "one-state infinite horizon and optimal action"{
+    let .Ok(m)=MDP.new(1,2,[1.0f64,2.0],[1.0f64,1.0],[true,true],0.9)else{assert false
+        return}
+    let .Ok(r)=m.value_iteration([0.0f64],1e-8,1000)else{assert false
+        return}
+    assert r.converged && r.policy[0]==1 && near(r.values[0],20.0,1e-8)
+    let .Ok(p)=m.policy_iteration([0u64],1e-10,10)else{assert false
+        return}
+    assert p.converged && p.policy[0]==1 && near(p.values[0],20.0,1e-10)
+}
+test "two state policy value matches simultaneous equations"{
+    let .Ok(m)=MDP.new(2,1,[1.0f64,3.0],[0.5f64,0.5,0.0,1.0],[true,true],0.8)else{assert false
+        return}
+    let .Ok(v)=m.evaluate_policy([0u64,0],1e-12)else{assert false
+        return}
+    assert near(v[1],15.0,1e-12)
+    assert near(v[0],7.0/0.6,1e-12)
+}
+test "finite horizon terminal payoff alters initial decision"{
+    let .Ok(m)=MDP.new(2,2,[0.0f64,-2.0,1.0,1.0],[1.0f64,0.0,0.0,1.0,0.0,1.0,0.0,1.0],[true,true,true,true],0.9)else{assert false
+        return}
+    let .Ok(h)=m.finite_horizon([0.0f64,10.0],1)else{assert false
+        return}
+    assert near(h.values[0],7.0,1e-12) && h.policies[0]==1
+    let .Ok(z)=m.finite_horizon([0.0f64,0.0],1)else{assert false
+        return}
+    assert z.values[0]==0.0 && z.policies[0]==0
+}
+test "infeasible actions never selected and residual certificate honest"{
+    let .Ok(m)=MDP.new(1,2,[1.0f64,100.0],[1.0f64,1.0],[true,false],0.9)else{assert false
+        return}
+    let .Ok(r)=m.value_iteration([0.0f64],1e-12,1)else{assert false
+        return}
+    assert !r.converged && r.policy[0]==0 && r.value_error_bound>=9.0-1e-12
+    assert m.evaluate_policy([1u64],1e-12) is .Err(.NoAction)
+}
+test "invalid stochastic matrix and unavailable state rejected"{
+    assert MDP.new(1,1,[1.0f64],[0.5f64],[true],0.9) is .Err(.InvalidProbability)
+    assert MDP.new(1,1,[1.0f64],[1.0f64],[false],0.9) is .Err(.NoAction)
+    assert MDP.new(1,1,[1.0f64],[1.0f64],[true],1.0) is .Err(.InvalidParameter)
+}

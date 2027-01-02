@@ -1,0 +1,66 @@
+namespace bloodfin.workspaces
+@derive(Copy)
+pub enum WorkspaceError{InvalidGrid,InvalidInput,ModelFailure,Limit}
+pub struct PricingView{pub base_price:f64,pub greeks:Option<bloodfin.pricing.Greeks>,pub implied_vol:Option<f64>,pub prices:Vec<bloodfin.charts.Sample>,pub deltas:Vec<bloodfin.charts.Sample>}
+pub fn pricing_view(side:bloodfin.pricing.Side,p:bloodfin.pricing.European,spots:[f64],observed_price:Option<f64>,max_vol:f64,tolerance:f64)->Result<PricingView,WorkspaceError>{
+    if spots.len()==0 || spots.len()>10000{return .Err(.InvalidGrid)}
+    let .Some(base_price)=bloodfin.pricing.price(side,p)else{return .Err(.InvalidInput)}
+    let greeks=bloodfin.pricing.greeks(side,p)
+    let iv:Option<f64>=if observed_price is .Some(q){bloodfin.pricing.implied_volatility(side,p,q,max_vol,tolerance)}else{.None}
+    let prices=Vec.new<bloodfin.charts.Sample>()
+    let deltas=Vec.new<bloodfin.charts.Sample>()
+    for i in 0..spots.len(){
+        let s=spots[i]
+        if !s.is_finite() || s<=0.0 || (i>0 && s<=spots[i-1]){return .Err(.InvalidGrid)}
+        let q=bloodfin.pricing.European{spot:s,..p}
+        let .Some(v)=bloodfin.pricing.price(side,q)else{return .Err(.ModelFailure)}
+        prices.push(bloodfin.charts.Sample{x:s,y:v})
+        if bloodfin.pricing.greeks(side,q) is .Some(g){deltas.push(bloodfin.charts.Sample{x:s,y:g.delta})}
+    }
+    .Ok(PricingView{base_price,greeks,implied_vol:iv,prices,deltas})
+}
+pub struct CurveView{pub discounts:Vec<bloodfin.charts.Sample>,pub zero_rates:Vec<bloodfin.charts.Sample>}
+pub fn curve_view(c:bloodfin.curves.Curve,times:[f64])->Result<CurveView,WorkspaceError>{
+    if times.len()==0 || times.len()>10000{return .Err(.InvalidGrid)}
+    let discounts=Vec.new<bloodfin.charts.Sample>()
+    let zero_rates=Vec.new<bloodfin.charts.Sample>()
+    for i in 0..times.len(){
+        let t=times[i]
+        if !t.is_finite() || t<0.0 || (i>0 && t<=times[i-1]){return .Err(.InvalidGrid)}
+        let .Ok(df)=c.discount_time(t,.Reject)else{return .Err(.ModelFailure)}
+        discounts.push(bloodfin.charts.Sample{x:t,y:df})
+        if t>0.0{
+            let z= -df.ln()/t
+            if !z.is_finite(){return .Err(.ModelFailure)}
+            zero_rates.push(bloodfin.charts.Sample{x:t,y:z})
+        }
+    }
+    .Ok(CurveView{discounts,zero_rates})
+}
+pub struct FrontierView{pub solutions:Vec<bloodfin.portfolio.Solution>,pub risk_return:Vec<bloodfin.charts.Sample>}
+pub fn frontier_view(cov:bloodfin.linalg.Matrix,mu:[f64],lo:[f64],hi:[f64],aversions:[f64],tol:f64,max_iterations:u64)->Result<FrontierView,WorkspaceError>{
+    if aversions.len()==0 || aversions.len()>256{return .Err(.Limit)}
+    let .Ok(solutions)=bloodfin.portfolio.efficient_frontier(cov,mu,lo,hi,aversions,tol,max_iterations)else{return .Err(.ModelFailure)}
+    let risk_return=Vec.new<bloodfin.charts.Sample>()
+    for s in solutions{
+        if s.status is .Converged && s.variance>=0.0{risk_return.push(bloodfin.charts.Sample{x:s.variance.sqrt(),y:s.expected_return})}
+    }
+    // Point order follows supplied risk-aversion order; use scatter, not line.
+    .Ok(FrontierView{solutions,risk_return})
+}
+pub struct RiskView{pub tail:bloodfin.risk.HistoricalRisk,pub drawdown:bloodfin.risk.DrawdownReport,pub equity:Vec<bloodfin.charts.Sample>,pub underwater:Vec<bloodfin.charts.Sample>}
+pub fn risk_view(losses:[f64],equity:[f64],confidence:f64)->Result<RiskView,WorkspaceError>{
+    if equity.len()>1000000 || losses.len()>1000000{return .Err(.Limit)}
+    let .Ok(tail)=bloodfin.risk.historical(losses,confidence)else{return .Err(.InvalidInput)}
+    let .Ok(drawdown)=bloodfin.risk.drawdown(equity)else{return .Err(.InvalidInput)}
+    let values=Vec.new<bloodfin.charts.Sample>()
+    let underwater=Vec.new<bloodfin.charts.Sample>()
+    let peak=equity[0]
+    for i in 0..equity.len(){
+        let e=equity[i]
+        peak=peak.max(e)
+        values.push(bloodfin.charts.Sample{x:i.to_f64(),y:e})
+        underwater.push(bloodfin.charts.Sample{x:i.to_f64(),y:e/peak-1.0})
+    }
+    .Ok(RiskView{tail,drawdown,equity:values,underwater})
+}

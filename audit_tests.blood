@@ -1,0 +1,81 @@
+namespace bloodfin.audit
+priv fn bar(t:u64,o:u64,c:u64,v:u64)->bloodfin.marketdata.Bar{
+    bloodfin.marketdata.Bar{time:t,instrument:1,open:o,close:c,high:if o>c{o}else{c},low:if o<c{o}else{c},volume:v}
+}
+test "CSV overflow classification consistent in every field and excessive columns refused"{
+    assert bloodfin.marketdata.from_csv(b"time,instrument,open,high,low,close,volume\n18446744073709551616,1,100,100,100,100,1") is .Err(.Overflow)
+    assert bloodfin.marketdata.from_csv(b"time,instrument,open,high,low,close,volume\n1,1,100,100,100,100,1,2,3,4,5") is .Err(.InvalidFormat)
+    let .Ok(r)=bloodfin.marketdata.from_csv(b"time,instrument,open,high,low,close,volume\r\n1,1,100,100,100,100,1\r\n")else{assert false
+        return}
+    assert r.len()==1
+}
+test "binary data to backtest to independent FIFO ledger exact reconciliation"{
+    let bars=[bar(1,100,100,20),bar(2,110,120,20),bar(3,125,130,20),bar(4,115,100,20),bar(5,90,95,20)]
+    let .Ok(bytes)=bloodfin.marketdata.encode_bars(bars)else{assert false
+        return}
+    let .Ok(data)=bloodfin.marketdata.decode_bars(bytes)else{assert false
+        return}
+    let cfg=bloodfin.backtest.Config{initial_cash:2000,fee:3,slippage_ticks:1,participation_bps:10000}
+    let .Ok(r)=bloodfin.backtest.run(data,[Option.Some(6u64),.Some(10),.Some(3),.Some(0),.None],cfg)else{assert false
+        return}
+    let l=bloodfin.ledger.Ledger.new(cfg.initial_cash)
+    let f:u64=0
+    for i in 0..r.points.len(){
+        let point=r.points[i]
+        while f<r.fills.len() && r.fills[f].timestamp==point.time{
+            let fill=r.fills[f]
+            let side:bloodfin.ledger.Side=if fill.side is .Buy{.Buy}else{.Sell}
+            assert l.apply(bloodfin.ledger.Trade{instrument:1,side,quantity:fill.quantity,price:fill.price,fee:fill.fee}) is .Ok(_)
+            f+=1
+        }
+        let .Ok(a)=l.account([bloodfin.ledger.Mark{instrument:1,price:data[i].close}])else{assert false
+            return}
+        assert a.cash==point.cash && a.equity==point.equity
+        let .Ok(position)=l.position(1)else{assert false
+            return}
+        assert position==point.position
+    }
+    let .Ok(a)=l.account([])else{assert false
+        return}
+    assert f==4 && a.equity==r.ending_cash && a.fees==r.total_fees
+    assert a.equity+a.realized_loss+a.fees==cfg.initial_cash+a.realized_gain
+}
+test "depth sweep agrees with actual order book execution notionals"{
+    let .Ok(b)=bloodfin.book.Book.new(10)else{assert false
+        return}
+    assert b.submit(bloodfin.book.Request{id:1,side:.Sell,kind:.Limit,tif:.GTC,price:105,quantity:3}) is .Ok(_)
+    assert b.submit(bloodfin.book.Request{id:2,side:.Sell,kind:.Limit,tif:.GTC,price:100,quantity:4}) is .Ok(_)
+    let .Ok(levels)=b.levels(.Sell)else{assert false
+        return}
+    let .Ok(s)=bloodfin.ledger.sweep(.Buy,levels,6,.Some(105),1000,3)else{assert false
+        return}
+    let .Ok(e)=b.submit(bloodfin.book.Request{id:3,side:.Buy,kind:.Limit,tif:.IOC,price:105,quantity:6})else{assert false
+        return}
+    let notional:u64=0
+    for f in e.fills{notional+=f.price*f.quantity}
+    assert e.filled==s.quantity && notional==s.notional && notional==610 && s.fee==3
+}
+test "PDE put-call parity with dividend and jump mixture zero intensity check"{
+    let p=bloodfin.pricing.European{spot:100.0,strike:105.0,years:0.5,rate:0.04,dividend:0.02,volatility:0.23}
+    let config=bloodfin.pde.Config{spot_max:300.0,space_steps:120,time_steps:100,scheme:.CrankNicolson,exercise:.European,sor_omega:1.2,sor_tolerance:1e-8,sor_max_iterations:200}
+    let .Ok(c)=bloodfin.pde.price(.Call,p,config)else{assert false
+        return}
+    let .Ok(q)=bloodfin.pde.price(.Put,p,config)else{assert false
+        return}
+    let parity=p.spot*(-p.dividend*p.years).exp()-p.strike*(-p.rate*p.years).exp()
+    assert (c.value-q.value-parity).abs()<0.01
+    let .Ok(j)=bloodfin.jumps.european_mixture(.Call,p,bloodfin.jumps.Model{intensity:0.0,log_mean:0.3,log_sd:0.5},10)else{assert false
+        return}
+    let .Some(a)=bloodfin.pricing.price(.Call,p)else{assert false
+        return}
+    assert (j.price-a).abs()<1e-10 && (c.value-a).abs()<0.1
+}
+test "chart extreme constant domain remains finite and within viewport"{
+    let m=1.7976931348623157e308f64
+    let .Ok(r)=bloodfin.charts.line([bloodfin.charts.Sample{x:m,y: -m}],bloodfin.charts.Frame{width:100.0,height:100.0,padding:10.0},7)else{assert false
+        return}
+    for t in r.x_ticks{assert t.value.is_finite()}
+    for t in r.y_ticks{assert t.value.is_finite()}
+    assert r.points[0].x>=10.0 && r.points[0].x<=90.0 && r.points[0].y>=10.0 && r.points[0].y<=90.0
+}
+

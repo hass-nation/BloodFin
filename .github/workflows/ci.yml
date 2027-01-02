@@ -8,7 +8,7 @@ permissions:
 jobs:
   native:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned Blood release
@@ -35,7 +35,7 @@ jobs:
           blood --version
           blood check
       - name: Run VM tests
-        run: blood test
+        run: blood test --engine vm --skip-tag native-only
       - name: Run native tests
         run: blood test --engine native
       - name: Native benchmarks
@@ -43,3 +43,5 @@ jobs:
           uname -m
           lscpu
           blood bench --samples 3
+
+
